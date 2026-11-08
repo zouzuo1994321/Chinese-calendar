@@ -230,7 +230,7 @@ ck("回归 v1.9.18 调休上班日 → 绿（周末上班不放假）",
    and palette_for({"weekend": True, "workday": False})["main"].name() == "#c62828",
    "用户反馈「今天按照国内是调休，虽然是周末但是是上班的，所以这个需要调整」")
 ck("回归 版本号 v%s / %s" % (APP_VERSION, BUILD_CODE),
-   APP_VERSION == "1.9.27" and BUILD_CODE == "2610210028", VERSION_TITLE)
+   APP_VERSION == "1.9.28" and BUILD_CODE == "2611080029", VERSION_TITLE)
 ck("回归 生肖水印素材齐备",
    all(os.path.exists(os.path.join(_ZODIAC_DIR, "%s（%s）.png" % (s, t)))
        for s in ("龙", "马") for t in ("红", "绿")))
@@ -1425,7 +1425,7 @@ _HOL.make_template(_tpl23)
 _imp23 = _HOL.import_holidays(_tpl23, dest=os.path.join(os.path.dirname(_tpl23),
                                                         "h.json"))
 ck("[23] 模板可生成、可原样回导（放假 / 调休行数一致）",
-   _imp23["holiday_rows"] == 14 and _imp23["workday_rows"] == 6,
+   _imp23["holiday_rows"] == 14 and _imp23["workday_rows"] == 11,
    "模板回导：放假 %d 段 / 调休 %d 天 / 年份 %s"
    % (_imp23["holiday_rows"], _imp23["workday_rows"], _imp23["years"]))
 ck("[23] 假日探针 probe_holidays.py 存在",
@@ -1901,7 +1901,6 @@ ck("[28] 实测：值神行未跟随下移（墨迹顶仍为 517）",
 # ---- [29] 整窗等比缩放（v1.9.27：左右下角小三角 + 场景缩放宿主） ----
 import inspect as _insp29
 from ui.zoom import ScaleGrip as _SG29, ZoomView as _ZV29
-import ui_main as _uim29
 
 ck("[29] ui/zoom.py 提供 ZoomView / ScaleGrip",
    _ZV29.__name__ == "ZoomView" and _SG29.SIZE == 22,
@@ -1944,6 +1943,52 @@ _ck_dir29 = os.path.dirname(os.path.abspath(__file__))
 ck("[29] 缩放探针齐备（离屏 zoom_probe + 真机 zoom_real_probe）",
    os.path.exists(os.path.join(_ck_dir29, "zoom_probe.py"))
    and os.path.exists(os.path.join(_ck_dir29, "zoom_real_probe.py")))
+
+# ---- [30] v1.9.28：2027 放假安排 + 二十八宿星图「久开消失」容错 ----
+_hol27 = _HOL.BUILTIN_YEARS[2027]
+ck("[30] 2027 内置放假 7 段（春节 2/5–2/13 共 9 天，端午 / 中秋各 1 天）",
+   [tuple(x) for x in _hol27["holidays"]] ==
+   [("元旦", "2027-01-01", "2027-01-03"),
+    ("春节", "2027-02-05", "2027-02-13"),
+    ("清明节", "2027-04-03", "2027-04-05"),
+    ("劳动节", "2027-05-01", "2027-05-05"),
+    ("端午节", "2027-06-09", "2027-06-09"),
+    ("中秋节", "2027-09-15", "2027-09-15"),
+    ("国庆节", "2027-10-01", "2027-10-07")],
+   str(_hol27["holidays"]))
+ck("[30] 2027 调休上班 5 天", sorted(_hol27["workdays"]) ==
+   ["2027-01-31", "2027-02-14", "2027-05-08", "2027-09-26", "2027-10-09"],
+   str(sorted(_hol27["workdays"])))
+_hol27_bad = [d for d in ["2027-06-09", "2027-09-15"] if not _HOL.get_holiday(
+    date(*map(int, d.split("-"))))]
+ck("[30] 端午 / 中秋为单日假（不再误扩成 3 天）", not _hol27_bad, str(_hol27_bad))
+ck("[30] 2027 春节 9 天且首尾都命中", _HOL.get_holiday(date(2027, 2, 5)) == "春节"
+   and _HOL.get_holiday(date(2027, 2, 13)) == "春节"
+   and _HOL.get_holiday(date(2027, 2, 14)) is None)
+
+# 星图容错：失败绝不写进正缓存（这是「久开之后星图永久空白」的根因）
+_src_src = inspect.getsource(_uit._xiu_source)
+_src_pix = inspect.getsource(_uit.xiu_pixmap)
+_src_idx = inspect.getsource(_uit._xiu_index)
+_src_sc = inspect.getsource(_uit._pix_scaled)
+ck("[30] 星图素材：读不到只记失败时刻、不写正缓存",
+   "_mark_failed(path)" in _src_src and "_XIU_SRC_CACHE[path] = img" in _src_src
+   and "return None" in _src_src, "用户反馈「开启久了红框里的星图就没了」")
+ck("[30] 星图成品：空 pixmap 不进缓存，命中空值按 miss 重建",
+   "_XIU_PIX_CACHE.pop(key, None)" in _src_pix
+   and "_XIU_PIX_CACHE[key] = pm" in _src_pix
+   and "not pm.isNull()" in _src_pix)
+ck("[30] 星图索引：空目录结果不钉死（可重建）",
+   "_mark_failed(\"__xiu_index__\")" in _src_idx and "if _XIU_INDEX:" in _src_idx)
+ck("[30] 通用位图缓存同样不缓存失败",
+   "_PIX_CACHE.pop(path, None)" in _src_sc or "_mark_failed(path)" in
+   inspect.getsource(_uit._pix_cached))
+ck("[30] 星图有矢量兜底（素材不可用时不留白）",
+   "_paint_xiu_fallback" in inspect.getsource(CalendarPage._paint_xiu)
+   and "xiu_figure" in inspect.getsource(CalendarPage._paint_xiu_fallback))
+ck("[30] 星图容错探针齐备",
+   os.path.exists(os.path.join(_ck_dir29, "probe_xiu_resilience.py"))
+   and os.path.exists(os.path.join(_ck_dir29, "soak_xiu.py")))
 
 failed = [n for n, c, _ in R if not c]
 print("\n==== UI 复核 (v%s) ==== total=%d passed=%d failed=%d"

@@ -2,9 +2,9 @@
 """国定假日 / 调休上班 实测（v1.9.18）。
 
 校验：
-  ① 内置表（2026 依国办发明电〔2025〕7 号）：放假区间与 6 个调休上班日逐条正确；
+  ① 内置表（2026 依国办发明电〔2025〕7 号；2027 依 2027 年安排通知）：放假区间与调休上班日逐条正确；
   ② 调休上班日**不算法定假日**、且页面信息里 `workday=True`、配色走绿；
-  ③ 模板可生成 → 可原样回导（放假 14 段 / 调休 6 天，与内置表一致）；
+  ③ 模板可生成 → 可原样回导（放假 14 段 / 调休 11 天，与内置表一致）；
   ④ 导入后**同一年整体覆盖**内置表，其余年份保持内置；
   ⑤ CSV 导入、无表头朴素读取、异常文件报错 均正常；
   ⑥ 用户表只落在指定路径，不污染工程目录。
@@ -60,6 +60,37 @@ ck("① 普通工作日（2026-10-12 周一）非假非调休",
    H.get_holiday(date(2026, 10, 12)) is None
    and not H.is_makeup_workday(date(2026, 10, 12)))
 
+# ---- 2027（v1.9.28 依国务院办公厅 2027 年部分节假日安排）----
+_EXPECT_2027 = [("元旦", "2027-01-01", "2027-01-03"),
+                ("春节", "2027-02-05", "2027-02-13"),
+                ("清明节", "2027-04-03", "2027-04-05"),
+                ("劳动节", "2027-05-01", "2027-05-05"),
+                ("端午节", "2027-06-09", "2027-06-09"),
+                ("中秋节", "2027-09-15", "2027-09-15"),
+                ("国庆节", "2027-10-01", "2027-10-07")]
+_EXPECT_WORK27 = ["2027-01-31", "2027-02-14", "2027-05-08",
+                  "2027-09-26", "2027-10-09"]
+ck("① 2027 放假 7 段（春节 2/5–2/13 共 9 天；端午 / 中秋各 1 天）",
+   [tuple(x) for x in H.BUILTIN_YEARS[2027]["holidays"]] == _EXPECT_2027,
+   str(H.BUILTIN_YEARS[2027]["holidays"]))
+ck("① 2027 调休上班 5 天",
+   sorted(H.BUILTIN_YEARS[2027]["workdays"]) == _EXPECT_WORK27,
+   str(sorted(H.BUILTIN_YEARS[2027]["workdays"])))
+_bad27 = []
+_days27 = 0
+for name, s, e in _EXPECT_2027:
+    d1 = date(*map(int, s.split("-")))
+    d2 = date(*map(int, e.split("-")))
+    _days27 += (d2 - d1).days + 1
+    if H.get_holiday(d1) != name or H.get_holiday(d2) != name:
+        _bad27.append((name, s, e))
+ck("① 2027 放假合计 29 天且每段首尾均命中",
+   not _bad27 and _days27 == 29, "%s days=%d" % (_bad27, _days27))
+ck("① 2027 的 5 个调休日：调休=True、非法定假日",
+   all(H.is_makeup_workday(date(*map(int, w.split("-"))))
+       and H.get_holiday(date(*map(int, w.split("-")))) is None
+       for w in _EXPECT_WORK27))
+
 # ---------- ② 页面信息与配色 ----------
 _cases = [
     (date(2026, 10, 10), True, "#1f9c3d", "周六调休上班 → 绿"),
@@ -84,8 +115,8 @@ H.make_template(tpl)
 ck("③ 模板生成成功且非空", os.path.getsize(tpl) > 3000,
    "%d B" % os.path.getsize(tpl))
 res = H.import_holidays(tpl, dest=dest)
-ck("③ 模板原样回导：放假 14 段 / 调休 6 天 / 覆盖 2026+2027",
-   res["holiday_rows"] == 14 and res["workday_rows"] == 6
+ck("③ 模板原样回导：放假 14 段 / 调休 11 天 / 覆盖 2026+2027",
+   res["holiday_rows"] == 14 and res["workday_rows"] == 11
    and res["years"] == [2026, 2027], str(res))
 ck("③ 用户表落在指定路径（未污染工程目录）",
    os.path.exists(dest) and not os.path.exists(H.holidays_path()),

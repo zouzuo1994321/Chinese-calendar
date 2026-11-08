@@ -4,6 +4,25 @@
 
 ## 版本历史
 
+### v1.9.28 (Build 2611080029) — 2026-11-08
+
+本轮两项，来自用户需求：**① 更新 2027 年放假安排；② 修「软件开启时间久了之后红框里的星图就没了」**。
+
+- **① 2027 年放假安排内置（`calendar_app/holidays.py`）**：
+  - 原 2027 条目是「等国务院通知」的**估算占位**（春节 2/5–2/11、端午 6/9–6/11、中秋 9/14–9/16，`workdays` 为空）。按用户提供（国务院办公厅 2027 年部分节假日安排）改为：
+    - 元旦 **1/1–1/3**（3 天）· 春节 **2/5–2/13**（9 天，除夕 → 正月初八）· 清明 **4/3–4/5**（3 天）· 劳动 **5/1–5/5**（5 天）· 端午 **6/9 单日** · 中秋 **9/15 单日** · 国庆 **10/1–10/7**（7 天）
+    - 调休上班 **5 天**：`2027-01-31`（周日）· `2027-02-14`（周日）· `2027-05-08`（周六）· `2027-09-26`（周日）· `2027-10-09`（周六）
+  - 逐日核验：2027 全年放假 **29 天**，7 段首尾端点全部命中；5 个调休日 `is_makeup_workday=True` 且 `get_holiday=None`（周末上班保持**绿**主题，不冒充法定假日）。
+  - 连带修正：`probe_holidays.py` 的模板往返计数由「调休 6 天」改为 **11 天**（2026 的 6 + 2027 的 5），并新增 4 条 2027 专项断言；`verify_ui [23]` 同一处计数同步。
+- **② 修「久开之后二十八宿星图消失」（`ui/theme.py` + `ui/page.py`）**：
+  - **现象对照**：用户截图的红框里，**星图整块变成空白纸面**，而同一格由 `drawText` 画的宿名「虚日鼠」仍在 —— 说明丢的只有 `drawPixmap` 那一笔，`xiu_pixmap()` 返回了空 pixmap。
+  - **根因（可复现，已钉进探针）**：素材读取一旦**瞬时失败**（frozen onefile 的 `_MEI` 临时目录被系统清理、或 PNG 被短暂占用锁定、或首帧恰逢目录未就绪），旧实现把 **`None` / 空 `QPixmap` 写进正缓存**（`_XIU_SRC_CACHE[path] = None`、`_XIU_PIX_CACHE[key] = QPixmap()`）⇒ **一次失败 = 永久空白**，文件恢复了也再不会重试；`_xiu_index()` 更把「扫不到任何 PNG」的空字典永久钉在 `_XIU_INDEX` 上。实测复现：临时把某张 PNG 改名 → 取图变空 → 改回 → **仍然为空**。
+  - **修复**：① 失败**只记发生时刻**（`_FAIL_AT`），按 `RETRY_COOLDOWN = 1.5s` 冷却重试，**正缓存只收成功产物**；② 缓存里若翻出空值，一律按 miss 处理并重建（防「pixmap 事后失效」）；③ `_xiu_index()` 的空结果不落缓存，目录恢复后能重建 28 条；④ `_pix_cached()` / `_pix_scaled()` 同属「失败被永久记住」的隐患，一并改成同样的策略（缩放比例变化会新开键位，更容易踩到）。
+  - **兜底**：新增 `_paint_xiu_fallback()` —— 素材确实不可用时，用 `calendar_app/xiu28.py::XIU_STARS` 的归一化线稿按主题色补画简笔星图，**星图区绝不整格留白**；素材恢复后自动换回 PNG。
+  - **验证**：`verify_ui.py` **260/260 → 270/270**（新增 `[30]` 组 10 条：2027 放假 7 段 / 调休 5 天 / 端午中秋单日 / 春节首尾、星图失败不落缓存、空值按 miss 重建、索引可重建、通用位图缓存不缓存失败、矢量兜底存在、两个新探针齐备）✓ · **新增** `probe_xiu_resilience.py` **16/16** ✓ · **新增** `soak_xiu.py` **12/12** ✓ · `zoom_probe.py` 42/42 ✓ · `zoom_real_probe.py`（真机）15/15 ✓ · `probe_holidays.py` 17 → **21/21** ✓ · `probe_fit.py` 14/14 ✓ · `probe_gua.py` 9/9 ✓ · `probe_bazi_prof.py` 17/17 ✓ · `probe_bazi_scale.py` 通过 ✓ · `ui_agenda_probe.py` 43/43 ✓ · `agenda_checks.py` 34/34 ✓ · `test_process.py` 18/18 ✓ · `geom_probe.py` 通过 ✓ · `font_weight_probe.py`（真机）9/9 ✓ · `window_mode_probe.py`（真机）17/17 ✓ · `xiu28` 自检 28/28 ✓ · `pyflakes` 零问题 ✓。
+- **实测数据**：soak 连续 3000+ 帧 repaint，星图区墨迹恒为 **365 px**（正常态）不掉零；GDI 28 → 28、USER 51 → 51、RSS 232 → 232 MB（**无句柄 / 内存泄漏**，故「久开」不是资源耗尽型退化，而是那次瞬时失败被永久记住）；素材全失效时矢量兜底墨迹 **165 px**（正常 PNG 态 365 px），恢复后当帧回到 365 px。
+- **改动文件**：`calendar_app/holidays.py`（2027 表 + 文档串）、`calendar_app/version.py`（`1.9.28` / `2611080029`）、`ui/theme.py`（`RETRY_COOLDOWN` / `_FAIL_AT` 与三个读取函数重写、`xiu_pixmap` 只收成功、索引不钉空）、`ui/page.py`（`QPointF` 导入、`_paint_xiu_fallback`、`_paint_xiu` 兜底分支、`xiu_figure` 导入）、`tools/dev_checks/probe_holidays.py`（+4 条、计数改 11）、`tools/dev_checks/verify_ui.py`（`[23]` 计数、`[30]` 组 10 条、版本断言）、`tools/dev_checks/probe_xiu_resilience.py`（新增）、`tools/dev_checks/soak_xiu.py`（新增）、`README.md`、`CHANGELOG.md`。
+
 ### v1.9.27 (Build 2610210028) — 2026-10-21
 
 本轮一项，来自用户需求：**左右下角各加一枚小三角，鼠标移过去才显示，按住可对软件做等比例缩放（不影响功能与布局）**。

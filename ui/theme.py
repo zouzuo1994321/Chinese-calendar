@@ -2,6 +2,7 @@
 """印刷主题层：素材路径 / 调色板 / 字体族 / 位图缓存（ui 包公共底座）。"""
 import os
 import sys
+import time
 
 from PySide6.QtCore import Qt, QRect, QRectF
 from PySide6.QtGui import (QBitmap, QColor, QFont, QImage, QLinearGradient,
@@ -162,13 +163,43 @@ _PIX_CACHE = {}
 _PIX_SCALED_CACHE = {}
 _PAPER_CACHE = {}
 
+# ---- 「读不到」不得变成永久判决（v1.9.28）----
+# 现象：软件久开之后「颜色」卡右侧的二十八宿星图**永久性变空白**（宿名文字仍在）。
+# 根因：素材读取一旦瞬时失败（frozen 下 onefile 的 _MEI 临时目录被系统/杀软清理、
+#   或文件被占用锁住），旧实现把 `None` / 空 QPixmap **写进正缓存**，此后每次绘制都
+#   直接命中这个「失败结论」—— 文件恢复了也再也不重试，于是星图再也回不来。
+# 处置：失败只记「发生时刻」，按 RETRY_COOLDOWN 冷却重试；**正缓存只收成功产物**。
+#   ⇒ 素材一旦可读，画面当帧（最多冷却期后）自行复原。
+RETRY_COOLDOWN = 1.5          # 秒：失败后多久允许重试一次
+_FAIL_AT = {}                 # 资源键 -> 上次失败时刻（time.monotonic）
+
+
+def _failed_recently(key):
+    return (time.monotonic() - _FAIL_AT.get(key, -1e9)) < RETRY_COOLDOWN
+
+
+def _mark_failed(key):
+    _FAIL_AT[key] = time.monotonic()
+
+
+def _mark_ok(key):
+    _FAIL_AT.pop(key, None)
+
 
 def _pix_cached(path):
-    """按路径缓存的原始 QPixmap（缺失时返回空 pixmap 并缓存该结果）。"""
+    """按路径缓存的原始 QPixmap（读不到时不缓存，冷却后自动重试）。"""
     pm = _PIX_CACHE.get(path)
-    if pm is None:
-        pm = QPixmap(path) if os.path.exists(path) else QPixmap()
-        _PIX_CACHE[path] = pm
+    if pm is not None and not pm.isNull():
+        return pm
+    if _failed_recently(path):
+        return QPixmap()
+    pm = QPixmap(path) if os.path.exists(path) else QPixmap()
+    if pm.isNull():
+        _PIX_CACHE.pop(path, None)
+        _mark_failed(path)
+        return QPixmap()
+    _mark_ok(path)
+    _PIX_CACHE[path] = pm
     return pm
 
 
@@ -176,12 +207,16 @@ def _pix_scaled(path, w, h):
     """按 (路径, 宽, 高) 缓存的预缩放 QPixmap（每帧省去一次平滑缩放）。"""
     key = (path, w, h)
     pm = _PIX_SCALED_CACHE.get(key)
-    if pm is None:
-        src = _pix_cached(path)
-        if src.isNull():
-            return QPixmap()
-        pm = src.scaled(w, h, Qt.IgnoreAspectRatio, Qt.SmoothTransformation)
-        _PIX_SCALED_CACHE[key] = pm
+    if pm is not None and not pm.isNull():
+        return pm
+    src = _pix_cached(path)
+    if src.isNull():
+        _PIX_SCALED_CACHE.pop(key, None)      # 失败不进正缓存
+        return QPixmap()
+    pm = src.scaled(w, h, Qt.IgnoreAspectRatio, Qt.SmoothTransformation)
+    if pm.isNull():
+        return QPixmap()
+    _PIX_SCALED_CACHE[key] = pm
     return pm
 
 
@@ -203,27 +238,43 @@ def _xiu_index():
 
     文件名形如 ``01 · 角宿-角木蛟.png`` —— 取「·」之后的首字（角 / 亢 / 氐 …）作键，
     与 `calendar_app.xiu28.XIU28` 的宿名一一对应；目录缺失时返回空字典（绘制端自动跳过）。
+
+    ⚠ v1.9.28：**空结果不落缓存**（旧实现把 ``{}`` 永久钉在 ``_XIU_INDEX`` 上 ——
+      只要第一次扫描恰逢素材目录还没就绪 / 临时被清，整辈子都拿不到星图）。
     """
     global _XIU_INDEX
-    if _XIU_INDEX is None:
+    if _XIU_INDEX:
+        return _XIU_INDEX
+    if _failed_recently("__xiu_index__"):
+        return _XIU_INDEX or {}
+    idx = {}
+    try:
+        for fn in os.listdir(XIU_DIR):
+            if not fn.lower().endswith(".png"):
+                continue
+            head = fn.split("·", 1)[-1].strip()
+            if head:
+                idx.setdefault(head[0], os.path.join(XIU_DIR, fn))
+    except OSError:
         idx = {}
-        try:
-            for fn in os.listdir(XIU_DIR):
-                if not fn.lower().endswith(".png"):
-                    continue
-                head = fn.split("·", 1)[-1].strip()
-                if head:
-                    idx.setdefault(head[0], os.path.join(XIU_DIR, fn))
-        except OSError:
-            pass
+    if idx:
+        _mark_ok("__xiu_index__")
         _XIU_INDEX = idx
-    return _XIU_INDEX
+    else:
+        _mark_failed("__xiu_index__")
+    return idx
 
 
 def _xiu_source(path):
-    """加载星图素材并裁到墨迹包围盒（透明边全部去掉），按路径缓存。"""
+    """加载星图素材并裁到墨迹包围盒（透明边全部去掉），按路径缓存。
+
+    ⚠ v1.9.28：**读不到（或解码失败）不写正缓存**，只记失败时刻 —— 这是「久开之后
+      星图永久消失」的根治点：瞬时失败不再变成永久结论。
+    """
     if path in _XIU_SRC_CACHE:
         return _XIU_SRC_CACHE[path]
+    if _failed_recently(path):
+        return None
     img = None
     if path and os.path.exists(path):
         raw = QImage(path)
@@ -232,6 +283,10 @@ def _xiu_source(path):
             bb = QRegion(QBitmap.fromImage(img.createAlphaMask())).boundingRect()
             if bb.width() > 0 and bb.height() > 0:
                 img = img.copy(bb)
+    if img is None or img.isNull():
+        _mark_failed(path)
+        return None
+    _mark_ok(path)
     _XIU_SRC_CACHE[path] = img
     return img
 
@@ -241,28 +296,33 @@ def xiu_pixmap(name, color, box_w, box_h):
 
     三级缓存：素材（按路径）→ 成品（按 路径 / 颜色 / 尺寸）。`paintEvent` 每帧调用，
     命中缓存后只是取一次字典，不得在绘制期读盘或缩放。
+
+    ⚠ v1.9.28：**空 QPixmap 绝不进成品缓存**（旧实现会把一次失败钉成永久空白）；
+      缓存里若翻出空 pixmap，按 miss 处理并重建。
     """
     path = _xiu_index().get(name)
     key = (path, QColor(color).name(), int(box_w), int(box_h))
     pm = _XIU_PIX_CACHE.get(key)
-    if pm is not None:
+    if pm is not None and not pm.isNull():
         return pm
+    _XIU_PIX_CACHE.pop(key, None)
     src = _xiu_source(path) if path else None
-    if src is None:
-        pm = QPixmap()
-    else:
-        sc = min(box_w / float(src.width()), box_h / float(src.height()))
-        w = max(1, int(round(src.width() * sc)))
-        h = max(1, int(round(src.height() * sc)))
-        small = src.scaled(w, h, Qt.IgnoreAspectRatio, Qt.SmoothTransformation)
-        out = QImage(w, h, QImage.Format_ARGB32_Premultiplied)
-        out.fill(Qt.transparent)
-        q = QPainter(out)
-        q.drawImage(0, 0, small)
-        q.setCompositionMode(QPainter.CompositionMode_SourceIn)
-        q.fillRect(QRect(0, 0, w, h), QColor(color))
-        q.end()
-        pm = QPixmap.fromImage(out)
+    if src is None or src.isNull():
+        return QPixmap()                 # 失败：不缓存，下帧再看
+    sc = min(box_w / float(src.width()), box_h / float(src.height()))
+    w = max(1, int(round(src.width() * sc)))
+    h = max(1, int(round(src.height() * sc)))
+    small = src.scaled(w, h, Qt.IgnoreAspectRatio, Qt.SmoothTransformation)
+    out = QImage(w, h, QImage.Format_ARGB32_Premultiplied)
+    out.fill(Qt.transparent)
+    q = QPainter(out)
+    q.drawImage(0, 0, small)
+    q.setCompositionMode(QPainter.CompositionMode_SourceIn)
+    q.fillRect(QRect(0, 0, w, h), QColor(color))
+    q.end()
+    pm = QPixmap.fromImage(out)
+    if pm.isNull():
+        return QPixmap()
     _XIU_PIX_CACHE[key] = pm
     return pm
 

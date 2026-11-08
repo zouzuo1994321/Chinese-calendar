@@ -3,7 +3,7 @@
 import os
 from datetime import date, datetime
 
-from PySide6.QtCore import (QPoint, QRect, QRectF, Qt, QEvent, QTimer,
+from PySide6.QtCore import (QPoint, QPointF, QRect, QRectF, Qt, QEvent, QTimer,
                             Signal)
 from PySide6.QtGui import (QBrush, QColor, QCursor, QFont, QFontMetricsF,
                            QLinearGradient, QPainter, QPen)
@@ -14,7 +14,7 @@ from calendar_app import fonts as calendar_app_fonts
 from calendar_app.engine import (get_day_info, SHENGXIAO_LIST, SHENGXIAO_2CHAR,
                                  ANIMAL_TO_2CHAR)
 from calendar_app.gua import gua_tip
-from calendar_app.xiu28 import xiu_full_name
+from calendar_app.xiu28 import xiu_figure, xiu_full_name
 from calendar_app import version as VER
 
 from ui.theme import (COLOR_CHIPS, _font, _lf_asset, _painter_shear, _paper_pixmap,
@@ -1179,6 +1179,10 @@ class CalendarPage(QWidget):
         if not pm.isNull():
             p.drawPixmap(box.left() + (box.width() - pm.width()) // 2,
                          box.top() + (box.height() - pm.height()) // 2, pm)
+        else:
+            # v1.9.28 兜底：素材一时读不到（frozen 下 _MEI 被清理 / 文件被占用）时，
+            # 退回 v1.9.22 的矢量线稿，星图位置绝不整格留白。素材恢复后自动换回 PNG。
+            self._paint_xiu_fallback(p, xiu, box, main)
 
         # 宿名（柳土獐 / 角木蛟 …），10px 黑体居中；矩形顶 r.bottom()-12，墨迹下缘距
         # 卡片下框线 3 行（v1.9.23 起）
@@ -1189,6 +1193,34 @@ class CalendarPage(QWidget):
                    Qt.AlignCenter,
                    xiu_full_name(xiu, self.info.get("xiu_zheng", ""),
                                  self.info.get("xiu_animal", "")))
+
+    def _paint_xiu_fallback(self, p, xiu, box, main):
+        """星图素材不可用时的矢量兜底（复用 v1.9.22 的 `XIU_STARS` 线稿）。
+
+        `calendar_app.xiu28.XIU_STARS` 的坐标是 0..1 归一化值，这里等比映射进 ``box``
+        并留 4px 内边距；点、线都按当前主题主色画，视觉上是「简笔星图」而不是空白。
+        仅在 `xiu_pixmap()` 返回空 pixmap 时调用（见 `_paint_xiu`）。
+        """
+        fig = xiu_figure(xiu)
+        if not fig:
+            return
+        stars, edges = fig
+        w = max(1, box.width() - 8)
+        h = max(1, box.height() - 8)
+        pts = [QPointF(box.left() + 4 + sx * w, box.top() + 4 + sy * h)
+               for sx, sy in stars]
+        p.save()
+        p.setRenderHint(QPainter.Antialiasing, True)
+        p.setBrush(Qt.NoBrush)
+        p.setPen(QPen(main, 1.0))
+        for a, b in edges:
+            if a < len(pts) and b < len(pts):
+                p.drawLine(pts[a], pts[b])
+        p.setPen(Qt.NoPen)
+        p.setBrush(main)
+        for q_ in pts:
+            p.drawEllipse(q_, 1.5, 1.5)
+        p.restore()
 
     def _advice_rects(self):
         """事业/感情/出行/财务 四张卡片的几何（与 _paint_advice 完全一致）。
