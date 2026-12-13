@@ -162,7 +162,27 @@ for i in range(N):
     page.repaint()
     app.processEvents()
 ms = (time.perf_counter() - t0) * 1000.0 / N
-ck("[4] 逐帧整页绘制 < 8ms（缓存生效）", ms < 8.0, "%.2f ms/帧 ≈ %.0f fps" % (ms, 1000.0 / ms))
+# v1.9.29：这条断言本来写死 `< 8ms`，但整页帧耗时**随机器负载浮动**（同一台机上
+# 实测 6~11ms 都出现过），一旦超过阈值就红，而红的原因往往与「缓存是否生效」无关。
+# 改为「量级兜底 + 相对加速比」两段：
+#   · 绝对量级只防数量级退化（> 20ms 说明某处开始每帧读盘/大图缩放）；
+#   · 相对项才是这条断言的本意 —— 缓存生效的帧必须显著快于「每帧清空缓存」的冷帧。
+import ui.theme as _th4                                                # noqa: E402
+_cold_n = 6
+_t1 = time.perf_counter()
+for _i in range(_cold_n):
+    _th4._PIX_CACHE.clear()
+    _th4._PIX_SCALED_CACHE.clear()
+    _th4._PAPER_CACHE.clear()
+    _th4._XIU_OUT_CACHE.clear()
+    page._sheen_t = _i / float(_cold_n)
+    page.repaint()
+    app.processEvents()
+ms_cold = (time.perf_counter() - _t1) * 1000.0 / _cold_n
+ck("[4] 逐帧整页绘制量级正常（< 20ms，缓存生效）", ms < 20.0,
+   "%.2f ms/帧 ≈ %.0f fps（冷缓存 %.1f ms）" % (ms, 1000.0 / ms, ms_cold))
+ck("[4] 缓存确实生效：热帧至少比冷帧快 2×", ms_cold > ms * 2.0,
+   "热 %.2f ms / 冷 %.2f ms ≈ %.1f×" % (ms, ms_cold, ms_cold / max(ms, 1e-6)))
 
 import inspect
 import re
@@ -230,7 +250,7 @@ ck("回归 v1.9.18 调休上班日 → 绿（周末上班不放假）",
    and palette_for({"weekend": True, "workday": False})["main"].name() == "#c62828",
    "用户反馈「今天按照国内是调休，虽然是周末但是是上班的，所以这个需要调整」")
 ck("回归 版本号 v%s / %s" % (APP_VERSION, BUILD_CODE),
-   APP_VERSION == "1.9.28" and BUILD_CODE == "2611080029", VERSION_TITLE)
+   APP_VERSION == "1.9.33" and BUILD_CODE == "2612120005", VERSION_TITLE)
 ck("回归 生肖水印素材齐备",
    all(os.path.exists(os.path.join(_ZODIAC_DIR, "%s（%s）.png" % (s, t)))
        for s in ("龙", "马") for t in ("红", "绿")))
@@ -972,14 +992,14 @@ ck("[12] 建议卡全部落在页内且不压底部按钮/页脚",
 ck("[12] 鼠标移动接住建议卡悬停（_advice_rects 命中）",
    "_advice_rects" in _mv_src and "_hover_advice_key" in _mv_src)
 ck("[12] 悬停停留后才弹（dwell 计时器启动）",
-   "_dwell_timer.start" in _mv_src and "QToolTip.hideText" in _mv_src)
-ck("[12] 真正弹出完整建议（showText + info['advice']）",
-   inspect.getsource(CalendarPage._show_advice_tip).count("QToolTip.showText") >= 1
+   "_dwell_timer.start" in _mv_src and "self._hide_tip()" in _mv_src)
+ck("[12] 真正弹出完整建议（_show_tip + info['advice']）",
+   "self._show_tip(" in inspect.getsource(CalendarPage._show_advice_tip)
    and "info[\"advice\"]" in inspect.getsource(CalendarPage._show_advice_tip))
 ck("[12] 卡片悬停给手型光标提示可交互",
    "hit_key is not None" in _mv_src)
 ck("[12] 离开控件收起提示并复位状态",
-   "QToolTip.hideText" in inspect.getsource(CalendarPage.leaveEvent))
+   "self._hide_tip()" in inspect.getsource(CalendarPage.leaveEvent))
 # 修复②：生肖框未选显示「生肖 ⋯」，且 QSS 让下拉随主题红绿
 # 修复②（v1.9.1 修订）：未选生肖只显示「生肖」两字（占位文本 + index=-1，列表仅 12 生肖），
 # 悬停即弹出下拉，弹层滚轴随主题；此前「生肖 ⋯」占位项与红色箭头块均已废弃。
@@ -1334,10 +1354,10 @@ ck("[22] _paint_gua 逐爻自下而上绘制（阳爻整条 / 阴爻中断）",
 ck("[22] 卦象方框已接入 paintEvent（_paint_fortune 内调用 _paint_gua）",
    "_paint_gua(p)" in inspect.getsource(CalendarPage._paint_fortune))
 _src_mm = inspect.getsource(CalendarPage.mouseMoveEvent)
-ck("[22] 悬停 GUA_RECT → 停驻 200ms 弹卦象解释（QToolTip）",
+ck("[22] 悬停 GUA_RECT → 停驻 200ms 弹卦象解释（自绘 TipBox）",
    "on_gua" in _src_mm and "self.GUA_RECT.contains" in _src_mm
    and "_gua_dwell_timer" in _src_mm
-   and "QToolTip.showText" in inspect.getsource(CalendarPage._show_gua_tip))
+   and "self._show_tip(" in inspect.getsource(CalendarPage._show_gua_tip))
 ck("[22] 悬停卦象时切换手型光标（on_gua 并入 hand 判定）",
    "or on_gua" in _src_mm or "on_gua)" in _src_mm)
 ck("[22] 卦象解释含卦名 / 内外卦 / 简释 / 起卦依据",
@@ -1706,16 +1726,17 @@ ck("[27] 异文登记只覆盖真实存在的分歧（集合 ≥2 且都非空�
 
 # ---- 绘制端（v1.9.24：贴用户 PNG 素材，不再矢量绘制） ----
 _src_px27 = inspect.getsource(CalendarPage._paint_xiu)
-_src_th27 = inspect.getsource(_TH.xiu_pixmap)
+_src_th27 = inspect.getsource(_TH.xiu_image)
 ck("[27] _paint_hours_colors 调用了 _paint_xiu（星图画在「颜色」卡内）",
    "_paint_xiu" in inspect.getsource(CalendarPage._paint_hours_colors)
-   and "xiu_pixmap(" in _src_px27 and "xiu_full_name(" in _src_px27)
-ck("[27] v1.9.24 星图改为素材贴图：drawPixmap 居中绘制，不再走矢量线稿",
-   "drawPixmap(" in _src_px27 and "xiu_figure(" not in _src_px27
+   and "xiu_image(" in _src_px27 and "xiu_full_name(" in _src_px27)
+ck("[27] v1.9.24 星图改为素材贴图：居中贴图绘制，不再走矢量线稿",
+   ("drawImage(" in _src_px27 or "drawPixmap(" in _src_px27)
+   and "xiu_figure(" not in _src_px27
    and "drawLine(" not in _src_px27 and "drawEllipse(" not in _src_px27)
-ck("[27] 贴图走 ui.theme.xiu_pixmap（等比 + CompositionMode_SourceIn 主题着色 + 三级缓存）",
-   "xiu_pixmap(" in _src_px27 and "CompositionMode_SourceIn" in _src_th27
-   and "_XIU_PIX_CACHE" in _src_th27
+ck("[27] 贴图走 ui.theme.xiu_image（等比 + CompositionMode_SourceIn 主题着色 + 三级缓存）",
+   "xiu_image(" in _src_px27 and "CompositionMode_SourceIn" in _src_th27
+   and "_XIU_OUT_CACHE" in _src_th27
    and "_XIU_SRC_CACHE" in inspect.getsource(_TH._xiu_source))
 ck("[27] v1.9.23 删除星图外部边框（_paint_xiu 内已无任何 drawRect / drawRoundedRect）",
    "drawRoundedRect" not in _src_px27 and "drawRect" not in _src_px27
@@ -1968,16 +1989,16 @@ ck("[30] 2027 春节 9 天且首尾都命中", _HOL.get_holiday(date(2027, 2, 5)
 
 # 星图容错：失败绝不写进正缓存（这是「久开之后星图永久空白」的根因）
 _src_src = inspect.getsource(_uit._xiu_source)
-_src_pix = inspect.getsource(_uit.xiu_pixmap)
+_src_pix = inspect.getsource(_uit.xiu_image)
 _src_idx = inspect.getsource(_uit._xiu_index)
 _src_sc = inspect.getsource(_uit._pix_scaled)
 ck("[30] 星图素材：读不到只记失败时刻、不写正缓存",
    "_mark_failed(path)" in _src_src and "_XIU_SRC_CACHE[path] = img" in _src_src
    and "return None" in _src_src, "用户反馈「开启久了红框里的星图就没了」")
-ck("[30] 星图成品：空 pixmap 不进缓存，命中空值按 miss 重建",
-   "_XIU_PIX_CACHE.pop(key, None)" in _src_pix
-   and "_XIU_PIX_CACHE[key] = pm" in _src_pix
-   and "not pm.isNull()" in _src_pix)
+ck("[30] 星图成品：空图不进缓存，命中空值按 miss 重建",
+   "_XIU_OUT_CACHE.pop(key, None)" in _src_pix
+   and "_XIU_OUT_CACHE[key] = out" in _src_pix
+   and "not img.isNull()" in _src_pix)
 ck("[30] 星图索引：空目录结果不钉死（可重建）",
    "_mark_failed(\"__xiu_index__\")" in _src_idx and "if _XIU_INDEX:" in _src_idx)
 ck("[30] 通用位图缓存同样不缓存失败",
@@ -1989,6 +2010,339 @@ ck("[30] 星图有矢量兜底（素材不可用时不留白）",
 ck("[30] 星图容错探针齐备",
    os.path.exists(os.path.join(_ck_dir29, "probe_xiu_resilience.py"))
    and os.path.exists(os.path.join(_ck_dir29, "soak_xiu.py")))
+
+# ---- [31] v1.9.29：中间格「节日优先 · 节气当天」/ 缩放跟手 + 双击复位 / 星图 QImage ----
+# ⓵ 节气只在当天（不再回退成「下一个节气（将至）」）
+ck("[31] 节气只取当天：2026-12-10 无节气（冬至 12-22），不再显示「（将至）」",
+   get_day_info(date(2026, 12, 10))["jieqi"] == ""
+   and get_day_info(date(2026, 12, 22))["jieqi"] == "冬至",
+   "%r / %r" % (get_day_info(date(2026, 12, 10))["jieqi"],
+                get_day_info(date(2026, 12, 22))["jieqi"]))
+ck("[31] engine 里中间格用的 jieqi 只来自 getJieQi（不回退「（将至）」）",
+   'jieqi = _safe(lunar.getJieQi, "")' in inspect.getsource(_eng.get_day_info))
+# ⓶ 农历 / 道家节日进 info
+_f_0220 = get_day_info(date(2026, 3, 20))
+ck("[31] info 带 festival / festivals 字段",
+   "festival" in _f_0220 and "festivals" in _f_0220,
+   "%r" % (_f_0220.get("festival"),))
+ck("[31] 节日优先于节气，两者都有时用「·」连接",
+   CalendarPage.middle_title(_f_0220) == "龙头节 · 春分",
+   CalendarPage.middle_title(_f_0220))
+ck("[31] 只有节气 → 只显示节气",
+   CalendarPage.middle_title(get_day_info(date(2026, 12, 22))) == "冬至")
+ck("[31] 只有节日 → 只显示节日",
+   CalendarPage.middle_title(get_day_info(date(2026, 2, 17))) == "春节")
+ck("[31] 都没有 → 空串（走两行常规字号分支）",
+   CalendarPage.middle_title(get_day_info(date(2026, 12, 10))) == "")
+ck("[31] 历史数据里的「（将至）」后缀也会被剥掉",
+   CalendarPage.middle_title({"festival": "", "jieqi": "冬至（将至）"}) == "冬至")
+_src_mb = inspect.getsource(CalendarPage._paint_middle_band)
+ck("[31] 无节日无节气时不再画占位「—」，也不放大成 24px 两行",
+   '"—"' not in _src_mb and "_draw_fit_line(" in _src_mb
+   and "QRect(186, y + 3, 148, 25)" not in _src_mb)   # v1.9.29 的 24px 放大行带已删
+# ⓷ 中间格的两种排版都真的画出墨迹（离屏渲染，量中间格）
+_mid_rect = QRect(186, 322, 148, 56)
+
+
+def _mid_ink(d):
+    _pg = CalendarPage()
+    _pg.set_date(d)
+    _pg.repaint()
+    _im = _pg.grab(_mid_rect).toImage()
+    _n = 0
+    for _y in range(_im.height()):
+        for _x in range(_im.width()):
+            _c = _im.pixelColor(_x, _y)
+            if (_c.red() + _c.green() + _c.blue()) // 3 < 200:
+                _n += 1
+    return _n
+
+
+_ink_empty = _mid_ink(date(2026, 12, 10))
+_ink_title = _mid_ink(date(2026, 12, 20))     # 无节日、无节气 → 放大
+_ink_both = _mid_ink(date(2026, 3, 20))
+ck("[31] 中间格三种状态都有墨迹（不留白）",
+   _ink_empty > 100 and _ink_title > 100 and _ink_both > 100,
+   "%d / %d / %d" % (_ink_empty, _ink_title, _ink_both))
+
+# ---- ⓸ 缩放：拖拽跟手 + 双击复位 ----
+_src_cont = inspect.getsource(MainWindow._continue_scale_drag)
+ck("[31] 缩放系数走「主拖轴 1:1」（v1.9.30 取代最小二乘投影）",
+   "gx / w0 if ax == \"x\" else gy / h0" in _src_cont
+   and "(gx * w0 + gy * h0)" not in _src_cont)
+ck("[31] 主拖轴带 1.25 迟滞、状态记在 _scale_drag 里",
+   'd.get("axis")' in _src_cont and "oth > cur * 1.25" in _src_cont
+   and '"axis": None' in inspect.getsource(MainWindow._begin_scale_drag))
+ck("[31] 缩放拖拽期间关闭贴边吸附",
+   "not self._is_scaling()" in inspect.getsource(MainWindow.moveEvent))
+from ui.zoom import ScaleGrip as _SG29b                                     # noqa: E402
+ck("[31] 手柄双击复位已实现",
+   "_reset_scale" in inspect.getsource(_SG29b.mouseDoubleClickEvent)
+   and "DEFAULT_SCALE" in inspect.getsource(MainWindow._reset_scale))
+win._scale = 1.4
+win._apply_geometry()
+win._reset_scale()
+_lw31, _lh31 = win._logical_size()
+ck("[31] 双击复位回到 100% 且窗口 = 逻辑尺寸",
+   abs(win._scale - 1.0) < 1e-9 and (win.width(), win.height()) == (_lw31, _lh31),
+   "scale=%.2f %dx%d" % (win._scale, win.width(), win.height()))
+
+# ---- ⓹ 星图成品缓存改 QImage（QPixmap 会被平台作废） ----
+from PySide6.QtGui import QImage as _QI29                                   # noqa: E402
+from PySide6.QtGui import QPixmap as _QP29                                  # noqa: E402
+_xiu_img = _uit.xiu_image("角", page.P["main"],
+                          CalendarPage.XIU_RECT.width(), 49)
+ck("[31] xiu_image 返回非空 QImage（绘制端 drawImage 用它）",
+   isinstance(_xiu_img, _QI29) and not _xiu_img.isNull(),
+   "%dx%d" % (_xiu_img.width(), _xiu_img.height()))
+ck("[31] 成品缓存里没有 QPixmap（平台位图一律不驻留）",
+   not [k for k, v in _uit._XIU_OUT_CACHE.items() if isinstance(v, _QP29)])
+_blank_q29 = _QI29(8, 8, _QI29.Format_ARGB32_Premultiplied)
+_blank_q29.fill(0)
+ck("[31] 全透明成品被 _has_ink 挡住（不返回、不缓存）",
+   _uit._has_ink(_blank_q29) is False,
+   "%d 个不透明像素" % 0)
+ck("[31] 屏幕 / DPI 变化触发位图缓存整体重建",
+   "purge_pixmap_caches" in inspect.getsource(MainWindow.changeEvent)
+   and "ScreenChangeInternal" in inspect.getsource(MainWindow.changeEvent))
+
+# ---- [32] v1.9.30：页头副行「沿用上一版本的节气提示」/ 中间格字号回退 ----
+# ⓵ jieqi_next：当日无节气时给出「下一个节气」名字（不带后缀）
+_jq_1210 = get_day_info(date(2026, 12, 10))
+ck("[32] jieqi_next 在无节气日 = 下一个节气名（冬至）",
+   _jq_1210.get("jieqi_next") == "冬至", "%r" % (_jq_1210.get("jieqi_next"),))
+ck("[32] 当日就是节气时 jieqi_next 为空（不重复提示）",
+   get_day_info(date(2026, 12, 22)).get("jieqi_next") == "")
+# ⓶ 中间格绝不看 jieqi_next（否则又变回「整年倒数下一个节气」）
+ck("[32] 中间格不吃 jieqi_next（无节日无节气仍为空串）",
+   CalendarPage.middle_title(_jq_1210) == "")
+ck("[32] middle_title 源码里不出现 jieqi_next",
+   "jieqi_next" not in inspect.getsource(CalendarPage.middle_title))
+# ⓷ header_right：当日 → 「节气 X」；否则 → 「节气 X（将至）」；假日/调休优先级不变
+_hr = CalendarPage.header_right
+ck("[32] 页头副行：无节气日显示「节气 冬至（将至）」（沿用上一版本）",
+   _hr(_jq_1210) == "节气 冬至（将至）", _hr(_jq_1210))
+ck("[32] 页头副行：节气当日直接显示「节气 冬至」",
+   _hr(get_day_info(date(2026, 12, 22))) == "节气 冬至")
+ck("[32] 页头副行不参与节日（节日只进中间格）",
+   _hr(get_day_info(date(2026, 2, 17))).startswith("节气 ")
+   and "春节" not in _hr(get_day_info(date(2026, 2, 17))),
+   _hr(get_day_info(date(2026, 2, 17))))
+ck("[32] 页头副行对缺失字段容错（旧快照没有 jieqi_next）",
+   _hr({"jieqi": ""}) == "" and _hr({"jieqi": "冬至（将至）"}) == "节气 冬至")
+ck("[32] _paint_header 的副行改用 header_right（不再直接用 middle_title）",
+   "self.header_right(info)" in inspect.getsource(CalendarPage._paint_header))
+# ⓸ 中间格「无节日无节气」与「有节日」共用 19 / 12 两行规格
+_ink_1230 = _mid_ink(date(2026, 12, 30))
+ck("[32] 中间格无节日无节气日仍不留白", _ink_1230 > 100, "%d px" % _ink_1230)
+ck("[32] 中间格无节日无节气的墨迹量 < 有节日日（不再放大填满）",
+   _ink_1230 < _ink_both, "%d vs %d" % (_ink_1230, _ink_both))
+ck("[32] 中间格两行字号与「有节日」分支一致（19 / 12）",
+   "19, ZH_FONT, QFont.Black" in _src_mb and "_font(12, ZH_FONT)" in _src_mb)
+
+# ---- [33] v1.9.31：悬停提示改自绘（QToolTip 会自己收起，用户报「消失得特别快」） ----
+from ui.tipbox import TipBox as _TipBox                                  # noqa: E402
+from calendar_app import fonts as calendar_app_fonts                     # noqa: E402
+import ui.tipbox as _uitb                                                # noqa: E402
+_src_tip = inspect.getsource(_uitb)
+ck("[33] 提示已改为自绘 TipBox（页面不再用 QToolTip.showText）",
+   "QToolTip.showText" not in inspect.getsource(CalendarPage._show_gua_tip)
+   and "QToolTip.showText" not in inspect.getsource(CalendarPage._show_advice_tip)
+   and "self._show_tip(" in inspect.getsource(CalendarPage._show_gua_tip))
+ck("[33] TipBox 是「不抢激活 + 鼠标穿透」的顶层提示窗",
+   "WA_ShowWithoutActivating" in _src_tip and "WA_TransparentForMouseEvents" in _src_tip
+   and "Qt.ToolTip" in _src_tip)
+ck("[33] 提示没有任何「超时自动收起」的计时器（只由悬停状态驱动）",
+   "QTimer" not in _src_tip and "singleShot" not in _src_tip)
+ck("[33] 页面的提示只在 命中变化 / 离开 / 隐藏 / 按下 / 撕页 时收",
+   all("self._hide_tip()" in inspect.getsource(_m)
+       for _m in (CalendarPage.mouseMoveEvent, CalendarPage.leaveEvent,
+                  CalendarPage.hideEvent, CalendarPage.mousePressEvent,
+                  CalendarPage.set_date)))
+_tb = _TipBox()
+_tb.show_text(chr(10).join(["丰卦（雷火丰）", "上震(雷) 下离(火)",
+                            "丰盛盈盛，宜把握盛时", "起卦 年支7+月11+日2"]),
+              QPoint(400, 300), page.P["box_bg"], page.P["dark"], page.P["main"],
+              calendar_app_fonts.sans_css())
+app.processEvents()
+ck("[33] 提示弹出后不遮光标（矩形不含锚点）",
+   _tb.isVisible() and not _tb.geometry().contains(QPoint(400, 300)),
+   "%s" % (_tb.geometry(),))
+ck("[33] 提示宽度受 MAX_TEXT_W 约束（长句自动折行）",
+   _tb.width() <= _TipBox.MAX_TEXT_W
+   and _tb.height() >= _tb.fontMetrics().height() + 2 * _TipBox.PAD_Y,
+   "%dx%d" % (_tb.width(), _tb.height()))
+_tb.hide_tip()
+ck("[33] hide_tip 后不可见且清空文本", (not _tb.isVisible()) and _tb.text_now() == "")
+# 长文本折行：给一段 > MAX_TEXT_W 的单行，宽不变、高变大
+_tb2 = _TipBox()
+_tb2.show_text("情绪平稳，宜细水长流，不宜争强好胜、急功近利，宜多沟通、少猜疑，静待时机",
+               QPoint(400, 300), page.P["box_bg"], page.P["dark"], page.P["main"],
+               calendar_app_fonts.sans_css())
+app.processEvents()
+ck("[33] 超长单行文本自动折成多行（高度 > 单行高 ×1.5）",
+   _tb2.width() <= _TipBox.MAX_TEXT_W
+   and _tb2.height() > _tb2.fontMetrics().height() * 1.5,
+   "%dx%d" % (_tb2.width(), _tb2.height()))
+_tb2.hide_tip()
+_tb2.deleteLater()
+_tb.deleteLater()
+
+# ---- [34] v1.9.32：中国道教节日 + 幸运数字；并删掉重复的「值神…」行 ----
+from calendar_app.daojiao import (DAOJIAO as _DAO, DAO_JIEQI as _DAOJQ,  # noqa: E402
+                                 dao_festivals as _dao_fest)
+from calendar_app.engine import (HETU_NUMBERS as _HETU,                 # noqa: E402
+                                 GAN_WUXING as _GW)
+_days = sum(len(v) for _m in _DAO.values() for v in _m.values())
+ck("[34] 道教节日表覆盖合理天数（100~150 个「月-日」格）", 100 <= _days <= 150,
+   "%d 天" % _days)
+ck("[34] 正月初一 = 天腊之辰", _dao_fest(1, 1) == ["天腊之辰"], "%r" % (_dao_fest(1, 1),))
+ck("[34] 五月初五含「地腊之辰」（多名按录入顺序）",
+   "地腊之辰" in _dao_fest(5, 5), "%r" % (_dao_fest(5, 5),))
+ck("[34] 七月十五 = 中元地官大帝诞辰",
+   _dao_fest(7, 15) == ["中元地官大帝诞辰"], "%r" % (_dao_fest(7, 15),))
+# 区间条目：六月初一至初六「南斗星君下降」、九月初一至初九「北斗九皇降世之辰」
+ck("[34] 区间条目展开正确（六月初一至初六 南斗星君下降）",
+   all(_dao_fest(6, d) == ["南斗星君下降"] for d in range(1, 7))
+   and _dao_fest(6, 7) == [])
+ck("[34] 区间条目展开正确（九月初一至初九 北斗九皇降世之辰）",
+   all("北斗九皇降世之辰" in _dao_fest(9, d) for d in range(1, 10))
+   and "北斗九皇降世之辰" not in _dao_fest(9, 10))
+# ⚠ 回归：单日条目第三位若误写成 1，会被当成「1 日至该日」的区间 →
+# 「北方五道诞辰」会盖满整个冬月（本次开发时确实踩到）
+ck("[34] 单日条目不被误当区间展开（冬月初六 西岳大帝诞辰）",
+   _dao_fest(11, 6) == ["西岳大帝诞辰"]
+   and _dao_fest(11, 5) == [] and _dao_fest(11, 7) == [],
+   "%r / %r / %r" % (_dao_fest(11, 5), _dao_fest(11, 6), _dao_fest(11, 7)))
+ck("[34] 闰月不加道教节日", _dao_fest(6, 1, leap=True) == [])
+ck("[34] 冬至 / 夏至 另有圣诞（元始天尊 / 灵宝天尊）",
+   "元始天尊诞辰" in _dao_fest(11, 14, jieqi="冬至")
+   and _DAOJQ.get("夏至") == "灵宝天尊诞辰")
+# ---- engine 接入 ----
+_i1214 = get_day_info(date(2026, 12, 14))     # 农历冬月初六，无民俗节日 / 无节气
+ck("[34] info 带 daojiao / daojiao_first / lucky_numbers 字段",
+   _i1214.get("daojiao") == ["西岳大帝诞辰"]
+   and _i1214.get("daojiao_first") == "西岳大帝诞辰"
+   and _i1214.get("lucky_numbers")
+       == list(_HETU[_GW[_i1214["day_ganzhi"][0]]]),
+   "%r / %r / %r" % (_i1214.get("daojiao"), _i1214.get("daojiao_first"),
+                     _i1214.get("lucky_numbers")))
+class _FakeLunar:
+    """只为验证「日干 → 河图数」映射；`get_lucky_numbers` 只读这一个方法。"""
+
+    def __init__(self, gan):
+        self._gan = gan
+
+    def getDayInGanZhi(self):
+        return self._gan + "子"
+
+
+from calendar_app.engine import get_lucky_numbers as _gln                  # noqa: E402
+_hetu_bad = [g for g in _GW if _gln(_FakeLunar(g)) != list(_HETU.get(_GW[g], ()))]
+ck("[34] 幸运数字 = 日干五行的河图数（一六水 二七火 三八木 四九金 五十土）",
+   _HETU == {"水": (1, 6), "火": (2, 7), "木": (3, 8), "金": (4, 9), "土": (5, 10)}
+   and not _hetu_bad,
+   "十个天干全部一致" if not _hetu_bad else "%r" % (_hetu_bad,))
+_ln_ok, _ln_bad = 0, []
+for _b in range(0, 366, 3):
+    _d = date(2027, 1, 1) + timedelta(days=_b)
+    _inf = get_day_info(_d)
+    _v = _inf.get("lucky_numbers") or []
+    _x = _GW.get(_inf["day_ganzhi"][0])
+    if _v == list(_HETU.get(_x, ())) and len(_v) == 2 and all(1 <= n <= 10 for n in _v):
+        _ln_ok += 1
+    else:
+        _ln_bad.append((_d, _inf["day_ganzhi"], _v))
+ck("[34] 幸运数字全年与日干五行一致、恒 2 个且落在 1..10",
+   _ln_bad == [], "%d/122 天一致" % _ln_ok if not _ln_bad else "%r" % (_ln_bad[:3],))
+# ---- 中间格：道教节日只作兜底，不顶掉民俗节日 / 节气 ----
+ck("[34] 中间格：只有道教节日时才显示它",
+   CalendarPage.middle_title({"festival": "", "jieqi": "",
+                              "daojiao_first": "湘子韩祖诞辰"}) == "湘子韩祖诞辰")
+ck("[34] 中间格：有民俗节日时不被道教节日顶掉（龙头节 · 春分）",
+   CalendarPage.middle_title(get_day_info(date(2026, 3, 20))) == "龙头节 · 春分",
+   CalendarPage.middle_title(get_day_info(date(2026, 3, 20))))
+ck("[34] 中间格：有节气时不被道教节日顶掉（冬至）",
+   CalendarPage.middle_title(get_day_info(date(2026, 12, 22))) == "冬至",
+   CalendarPage.middle_title(get_day_info(date(2026, 12, 22))))
+# ---- 中间格悬停：多条日看全量 ----
+_mtip = page.middle_tip({"daojiao": ["地腊之辰", "南方雷祖诞辰", "地祗温元帅诞辰"],
+                         "festivals": ["端午节"], "jieqi": "",
+                         "tianshen_type": "黄道", "tianshen": "金匮",
+                         "zhixing": "成"})
+ck("[34] 中间格悬停列出**全量**道教节日 + 民俗节日 + 值神",
+   all(n in _mtip for n in ("地腊之辰", "南方雷祖诞辰", "地祗温元帅诞辰", "端午节", "建除成日")),
+   _mtip.replace(chr(10), " / "))
+ck("[34] 中间格悬停：无节日时不弹（返回空串）",
+   page.middle_tip({"daojiao": [], "festivals": [], "jieqi": "冬至",
+                    "tianshen_type": "黄道", "tianshen": "司命",
+                    "zhixing": "破"}) == "")
+ck("[34] 中间格命中区与 _paint_middle_band 的 drawRect 一致（186,322,148,56）",
+   CalendarPage.MIDDLE_RECT == QRect(186, 322, 148, 56)
+   and "drawRect(186, y, 148, h)" in inspect.getsource(CalendarPage._paint_middle_band),
+   "%s" % (CalendarPage.MIDDLE_RECT,))
+ck("[34] 中间格只在「有节日」时给手型（mouseMoveEvent 用 _has_mid 判定）",
+   "_has_mid = bool(_md.get(\"daojiao\") or _md.get(\"festivals\"))"
+   in inspect.getsource(CalendarPage.mouseMoveEvent))
+# ---- 运势行：删掉重复的「值神 X·Y｜」 ----
+_src_f = inspect.getsource(CalendarPage._paint_fortune)
+ck("[34] 运势行不再重复「值神X·Y」（已由中间格承担）",
+   "值神%s·%s" not in _src_f and "info[\"tianshen_type\"]" not in _src_f)
+ck("[34] 运势行改显「幸运数字」", "幸运数字 %s" in _src_f
+   and "info.get(\"lucky_numbers\")" in _src_f)
+ck("[34] 运势行仍是恒定一行（不折行、不 elide）",
+   "_draw_fit_line" in _src_f)
+
+# ---- [35] v1.9.33：提示框字体先设进控件再量尺寸（否则末行被裁半行） ----
+_src_tb2 = inspect.getsource(_uitb)
+ck("[35] 提示文字号显式设进控件（不再只靠样式表 font-size）",
+   "font.setPixelSize(self.FONT_PX)" in _src_tb2
+   and "self.setFont(font)" in _src_tb2
+   and "font-size:" not in _src_tb2)
+
+
+def _tip_ink_probe(text, expect_lines):
+    """把边框画成红色、正文画成纯黑，逐行扫内部墨迹，量「末行距底边的余量」。"""
+    box = _TipBox()
+    box.show_text(text, QPoint(600, 400), "#ffffff", "#000000", "#ff0000",
+                  calendar_app_fonts.sans_css())
+    app.processEvents()
+    img = box.grab().toImage()
+    w, h = img.width(), img.height()
+    last = 0
+    for y in range(1, h - 1):
+        if any(img.pixelColor(x, y).red() < 100 for x in range(1, w - 1)):
+            last = y
+    fm = box.fontMetrics()
+    return box, h, last, h - 1 - last, fm, expect_lines
+
+
+_b2, _h2, _last2, _gap2, _fm2, _ln2 = _tip_ink_probe(
+    "道教节日：西岳大帝诞辰" + chr(10) + "值神：黑道 天刑 · 建除开日", 2)
+ck("[35] 两行文本高度够用（≥ 行数×lineSpacing + 上下内边距）",
+   _h2 >= _ln2 * _fm2.lineSpacing() + 2 * _TipBox.PAD_Y,
+   "h=%d 需 %d（lineSpacing %d）" % (_h2, _ln2 * _fm2.lineSpacing()
+                                     + 2 * _TipBox.PAD_Y, _fm2.lineSpacing()))
+ck("[35] 两行文本末行未被裁（距底边框仍留 ≥ PAD_Y-1 的内边距）",
+   _gap2 >= _TipBox.PAD_Y - 1, "余量 %d px" % _gap2)
+ck("[35] 提示框里的字体就是渲染用的那把（fontMetrics 与控件字体一致）",
+   _b2.font().pixelSize() == _TipBox.FONT_PX
+   and _fm2.lineSpacing() == QFontMetricsF(_b2.font()).lineSpacing(),
+   "%dpx / lineSpacing %d" % (_b2.font().pixelSize(), _fm2.lineSpacing()))
+_b2.deleteLater()
+_b3, _h3, _last3, _gap3, _fm3, _ln3 = _tip_ink_probe(
+    chr(10).join(["丰卦（雷火丰）", "上震(雷) 下离(火)",
+                  "丰盛盈盛，宜把握盛时", "起卦 年支7+月11+日2"]), 4)
+ck("[35] 四行文本末行同样不裁（卦象提示）", _gap3 >= _TipBox.PAD_Y - 1,
+   "h=%d 余量 %d px" % (_h3, _gap3))
+_b3.deleteLater()
+_b4, _h4, _last4, _gap4, _fm4, _ln4 = _tip_ink_probe(
+    "情绪平稳，宜细水长流，不宜争强好胜、急功近利，宜多沟通、少猜疑，静待时机", 0)
+ck("[35] 超长单行折行后末行不裁", _gap4 >= _TipBox.PAD_Y - 1,
+   "h=%d 余量 %d px" % (_h4, _gap4))
+_b4.deleteLater()
+
+failed = [n for n, c, _ in R if not c]
 
 failed = [n for n, c, _ in R if not c]
 print("\n==== UI 复核 (v%s) ==== total=%d passed=%d failed=%d"

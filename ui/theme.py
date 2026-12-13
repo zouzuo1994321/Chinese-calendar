@@ -229,7 +229,21 @@ def _pix_scaled(path, w, h):
 # ⚠ 着色走 `QPainter.CompositionMode_SourceIn`（C++ 一次性替换 RGB、保留原 alpha），
 #   比 `_tinted_pixmap()` 的逐像素 Python 循环快两个数量级（后者 300×300 要 ~60ms/张）。
 _XIU_SRC_CACHE = {}      # 路径 -> 已裁到墨迹的 QImage（失败为 None）
-_XIU_PIX_CACHE = {}      # (路径, 颜色, 宽, 高) -> 着色 + 缩放后的 QPixmap
+# ⚠ v1.9.29：这里**存的是 QImage，不再是 QPixmap**。
+# 现象（用户第二次报同一个 bug）：星图格子只剩「角木蛟」三字，图整块空白，
+#   且**回不来**。v1.9.28 已保证「读不到不写正缓存」，所以失败链早被切断；
+#   剩下的唯一通路是「正缓存里那个 QPixmap 变成了画不出东西的僵尸」。
+# 为什么 QPixmap 会僵尸：它是**平台侧资源**（Windows 上是 DIB + 平台 surface）。
+#   显示器休眠 / 分辨率与 DPI 变化 / 远程桌面重连 / 会话切换都会让平台把已分配的
+#   pixmap surface 作废，而 `QPixmap.isNull()` 只看宽高 —— 仍是 False，
+#   `drawPixmap()` 则静默画 0 笔。缓存握着它 ⇒ 空白一直持续到重启软件。
+#   同页的龙凤 / 纸纹也是 pixmap，但它们是**每帧从 `_PIX_CACHE` 取的同一 QPixmap**，
+#   用户没报它们消失，说明该机器上作废是**偶发**的（命中哪个算哪个）。
+# 处置：成品缓存改为 QImage（纯 CPU 内存，不存在「被平台作废」这回事），
+#   绘制端改用 `drawImage()` —— 光栅引擎下与 `drawPixmap()` 同为一次位块传送，
+#   帧成本不变，但彻底移除了这条失败通路。
+_XIU_OUT_CACHE = {}      # (路径, 颜色, 宽, 高) -> 着色 + 缩放后的成品 QImage
+_XIU_PIX_CACHE = _XIU_OUT_CACHE   # 兼容别名（v1.9.28 及更早的探针按旧名取用）
 _XIU_INDEX = None        # 宿名 -> 素材路径
 
 
@@ -291,24 +305,43 @@ def _xiu_source(path):
     return img
 
 
-def xiu_pixmap(name, color, box_w, box_h):
-    """宿名 → 按主题色着色的星图 QPixmap（等比缩放进 ``box_w`` × ``box_h``）。
+def _has_ink(img):
+    """QImage 里是否有任何不透明像素（用 alpha 掩码包围盒判断，C++ 侧一次完成）。
+
+    与 `_xiu_source` 同一套阈值口径：`createAlphaMask()` 以 alpha ≥ 128 为准。
+    v1.9.29 用它把「色彩化链路静默产出全透明成品」挡在正缓存之外 ——
+    这种成品 `isNull()` 为 False、`drawImage()` 一笔不画，正是「空白且回不来」
+    的另一条通路（`QPainter(out)` 未能 begin 时就是这个结果）。
+    """
+    if img is None or img.isNull():
+        return False
+    mask = img.createAlphaMask()
+    if mask.isNull():
+        return False
+    bb = QRegion(QBitmap.fromImage(mask)).boundingRect()
+    return bb.width() > 0 and bb.height() > 0
+
+
+def xiu_image(name, color, box_w, box_h):
+    """宿名 → 按主题色着色、等比缩放进 ``box_w`` × ``box_h`` 的成品 QImage。
 
     三级缓存：素材（按路径）→ 成品（按 路径 / 颜色 / 尺寸）。`paintEvent` 每帧调用，
     命中缓存后只是取一次字典，不得在绘制期读盘或缩放。
 
-    ⚠ v1.9.28：**空 QPixmap 绝不进成品缓存**（旧实现会把一次失败钉成永久空白）；
-      缓存里若翻出空 pixmap，按 miss 处理并重建。
+    ⚠ v1.9.28：**失败绝不进正缓存**（旧实现把一次失败钉成永久空白）；
+      缓存里若翻出空图，按 miss 处理并重建。
+    ⚠ v1.9.29：成品缓存**只收 QImage**（见 `_XIU_OUT_CACHE` 上方的成因说明），
+      且入缓存前过 `_has_ink()` —— 全透明成品既不返回也不缓存，调用方走矢量兜底。
     """
     path = _xiu_index().get(name)
     key = (path, QColor(color).name(), int(box_w), int(box_h))
-    pm = _XIU_PIX_CACHE.get(key)
-    if pm is not None and not pm.isNull():
-        return pm
-    _XIU_PIX_CACHE.pop(key, None)
+    img = _XIU_OUT_CACHE.get(key)
+    if img is not None and not img.isNull():
+        return img
+    _XIU_OUT_CACHE.pop(key, None)
     src = _xiu_source(path) if path else None
     if src is None or src.isNull():
-        return QPixmap()                 # 失败：不缓存，下帧再看
+        return QImage()                  # 失败：不缓存，下帧再看
     sc = min(box_w / float(src.width()), box_h / float(src.height()))
     w = max(1, int(round(src.width() * sc)))
     h = max(1, int(round(src.height() * sc)))
@@ -316,15 +349,45 @@ def xiu_pixmap(name, color, box_w, box_h):
     out = QImage(w, h, QImage.Format_ARGB32_Premultiplied)
     out.fill(Qt.transparent)
     q = QPainter(out)
+    if not q.isActive():                 # 画布没起来：不产出「假成品」
+        return QImage()
     q.drawImage(0, 0, small)
     q.setCompositionMode(QPainter.CompositionMode_SourceIn)
     q.fillRect(QRect(0, 0, w, h), QColor(color))
     q.end()
-    pm = QPixmap.fromImage(out)
-    if pm.isNull():
+    if not _has_ink(out):
+        _mark_failed(key)
+        return QImage()
+    _XIU_OUT_CACHE[key] = out
+    return out
+
+
+def xiu_pixmap(name, color, box_w, box_h):
+    """``xiu_image()`` 的 QPixmap 版本（兼容v1.9.28 及更早的调用点 / 探针）。
+
+    ⚠ 返回的是**每次现造**的 QPixmap，**不缓存** —— 缓存 QPixmap 正是 v1.9.29
+      修掉的那个「久开之后空白且回不来」的坑。绘制端应优先用 `xiu_image()`
+      + `drawImage()`。
+    """
+    img = xiu_image(name, color, box_w, box_h)
+    if img.isNull():
         return QPixmap()
-    _XIU_PIX_CACHE[key] = pm
-    return pm
+    return QPixmap.fromImage(img)
+
+
+def purge_pixmap_caches():
+    """清空全部平台位图缓存（屏幕 / DPI 变化时由窗口调用）。
+
+    屏幕切换、DPI 变更、远程桌面重连、显示器休眠唤醒之后，已分配的 QPixmap
+    可能被平台作废：`isNull()` 仍为 False，但一画就是空的。这类作废**无法在
+    Python 侧探测**，只能在事件到达时把缓存整体丢掉、下一帧重建 ——
+    重建成本是每张一次读盘 + 一次平滑缩放，只发生在分辨率变化的瞬间。
+    """
+    _PIX_CACHE.clear()
+    _PIX_SCALED_CACHE.clear()
+    _PAPER_CACHE.clear()
+    _XIU_OUT_CACHE.clear()
+    # 素材（QImage）与索引（纯路径）不依赖平台 surface，保留即可，避免整体重读盘。
 
 
 def _paper_pixmap(w, h):

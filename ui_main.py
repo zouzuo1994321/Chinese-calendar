@@ -14,8 +14,8 @@ import os
 import sys
 from datetime import date, datetime, timedelta
 
-from PySide6.QtCore import (QDate, QEasingCurve, QPoint, QRect, QRectF, Qt,
-                            QTimer, QVariantAnimation)
+from PySide6.QtCore import (QDate, QEasingCurve, QEvent, QPoint, QRect, QRectF,
+                            Qt, QTimer, QVariantAnimation)
 from PySide6.QtGui import (QColor, QFont, QIcon, QPainter, QPen,
                            QPixmap, QTransform)
 from PySide6.QtWidgets import (QApplication, QCheckBox, QDialog,
@@ -48,7 +48,7 @@ from ui.theme import (  # noqa: F401
     _PIX_CACHE, _PIX_SCALED_CACHE, _PAPER_CACHE, _ZODIAC_DIR,
     _font, _lf_asset, _mail_pixmap, _paper_pixmap,
     _pix_cached, _pix_scaled, _tinted_pixmap, _tone_of,
-    palette_for, settings_path, use_builtin_fonts)
+    palette_for, purge_pixmap_caches, settings_path, use_builtin_fonts)
 from ui.page import CalendarPage  # noqa: F401  兼容再导出
 from ui.agenda import AgendaPanel, AgendaExportDialog, AgendaImportDialog  # noqa: F401
 from ui.dialogs import BaziDialog, SanqingDialog  # noqa: F401  兼容再导出
@@ -345,26 +345,67 @@ class MainWindow(QMainWindow):
         self._scale_drag = {"corner": corner, "g": QPoint(gpos),
                             "pos": QPoint(self.x(), self.y()),
                             "w": self.width(), "h": self.height(),
-                            "scale": self._scale}
+                            "scale": self._scale,
+                            # v1.9.30：主拖轴，首次移动时按像素位移确定，之后带迟滞
+                            "axis": None}
 
     def _continue_scale_drag(self, gpos):
+        """拖动手柄 → 等比缩放。**手柄在主拖轴上必须 1:1 贴着鼠标**。
+
+        v1.9.29 修两处「定位和鼠标位置不完全一致」：
+
+        ① 贴边吸附抢位。拖拽期间 `self.move()` 会触发 `moveEvent` 的 14px 贴边
+           吸附（`SNAP_PX`），把窗口整体顶走最多 14px —— 手柄当场离开鼠标
+           （锚定左上角时表现为窗口上下跳一下）。故拖拽期间**关闭吸附**
+           （见 `moveEvent` 的 `not self._is_scaling()` 门）。
+           吸附是「用户自己挪窗口」的辅助，缩放手柄的实时跟随优先级更高。
+
+        ② 单轴取系数 ⇒ 另一轴必然漂移。旧实现取「变化更明显的那一轴」的
+           系数 k，等比反推另一轴；斜着拖时，被忽略的那条边与鼠标的偏差可
+           达数十像素。
+
+        v1.9.30 再改：v1.9.29 用的**最小二乘投影**
+            k − 1 = (gx·w₀ + gy·h₀) / (w₀² + h₀²)
+        数学上确实让「手柄到鼠标的欧氏距离」最小，但它把拖动量**按窗口长宽比
+        摊到两轴**：面板全开时窗口约 456×1034，横向拖 100px 只有
+        w₀²/(w₀²+h₀²) ≈ 16% 变成宽度变化（实测拖 148px 宽只 +25px），
+        手感就是「拖了几乎不动」，用户于是回拖补偿、窗口来回抖（录屏实测
+        宽度 ±150px）。
+
+        现改为**主拖轴 1:1**：谁在像素上被推得更狠，就由谁决定 k ——
+            横向主导：k = 1 + gx / w₀      （宽度变化 = 鼠标横移，1:1）
+            纵向主导：k = 1 + gy / h₀      （高度变化 = 鼠标纵移，1:1）
+        另一轴仍由 k 等比反推（整窗等比缩放的硬约束，两轴不可能同时 1:1），
+        所以「被推得更狠的那条边」一定精确贴手，另一条边必然有偏移 ——
+        这是等比缩放的固有代价，只能二选一，用户口径是「要跟鼠标」。
+        轴的选择带 1.25 迟滞（`axis` 记在拖拽状态里），避免两轴位移接近时
+        每帧来回切换导致窗口宽度跳变。
+        """
         d = self._scale_drag
         if not d:
             return
         dx = gpos.x() - d["g"].x()
         dy = gpos.y() - d["g"].y()
+        br = d["corner"] == "br"
         w0, h0 = float(d["w"]), float(d["h"])
-        if d["corner"] == "br":
-            kw, kh = (w0 + dx) / w0, (h0 + dy) / h0
+        gx = float(dx) if br else -float(dx)      # 该角的「变宽」方向位移
+        gy = float(dy)                            # 该角的「变高」方向位移
+        # 主拖轴：按像素位移判，带 1.25 迟滞（只在新轴明显更狠时才换）
+        ax = d.get("axis")
+        if ax is None:
+            ax = "x" if abs(gx) >= abs(gy) else "y"
         else:
-            kw, kh = (w0 - dx) / w0, (h0 - dy) / h0
-        # 只取「变化更明显的那一轴」的系数 ⇒ 严格等比，另一轴由系数反推
-        k = kw if abs(kw - 1.0) >= abs(kh - 1.0) else kh
+            cur = abs(gx) if ax == "x" else abs(gy)
+            oth = abs(gy) if ax == "x" else abs(gx)
+            if oth > cur * 1.25:
+                ax = "y" if ax == "x" else "x"
+        d["axis"] = ax
+        k = 1.0 + (gx / w0 if ax == "x" else gy / h0)
         s = max(self.MIN_SCALE, min(d["scale"] * k, self._max_scale()))
         if abs(s - self._scale) > 1e-4:
             self._scale = s
             self._apply_geometry()
-        if d["corner"] == "br":
+        if br:
             self.move(d["pos"].x(), d["pos"].y())          # 锚定左上角
         else:
             self.move(d["pos"].x() + d["w"] - self.width(), d["pos"].y())   # 锚定右上角
@@ -377,6 +418,32 @@ class MainWindow(QMainWindow):
             if g is not None and not g.underMouse():
                 g._fade_to(0.0)
         self._save_settings()
+
+    DEFAULT_SCALE = 1.0
+
+    def _reset_scale(self):
+        """双击小三角：恢复默认大小（100%），并保证窗口不跑出工作区。
+
+        v1.9.29 用户要求「双击小三角可以恢复默认大小」。只复位**尺寸**，
+        不动左上角位置（除非复位后窗口已越出屏幕，此时夹回工作区内）。
+        """
+        if self._scale_drag:          # 拖拽中不响应，避免与移动冲突
+            return
+        self._scale = self.DEFAULT_SCALE
+        self._apply_geometry()
+        self._clamp_into_screen()
+        self._save_settings()
+
+    def _clamp_into_screen(self):
+        """把窗口夹进当前屏幕工作区（比屏幕还大时贴左上角，不居中裁剪）。"""
+        g = self._avail_geo()
+        w, h = self.width(), self.height()
+        x = g.left() if w >= g.width() else max(g.left(), min(self.x(), g.right() + 1 - w))
+        y = g.top() if h >= g.height() else max(g.top(), min(self.y(), g.bottom() + 1 - h))
+        if (x, y) != (self.x(), self.y()):
+            self._snapping = True
+            self.move(x, y)
+            self._snapping = False
 
     def _toggle_panel(self, which: str):
         if which == "month":
@@ -862,6 +929,27 @@ class MainWindow(QMainWindow):
         super().resizeEvent(ev)
         self._layout_grips()
 
+    # ---------- 屏幕 / DPI 变化：丢弃平台位图缓存（v1.9.29） ----------
+    _DPR_EVENT = getattr(QEvent, "DevicePixelRatioChange", None)
+
+    def changeEvent(self, ev):
+        """屏幕切换、DPI 变更、远程桌面重连后，把已分配的 QPixmap 全部丢掉重建。
+
+        为什么必须这么做：QPixmap 是**平台侧资源**，上述事件会让平台作废已分配
+        的 surface，而 `QPixmap.isNull()` 只看宽高（仍是 False）——`drawPixmap()`
+        静默画 0 笔。这正是用户报的「时间一长星图就消失，宿名文字却还在」的
+        成因（星图成品曾以 QPixmap 形式长期驻留在缓存里）。
+        v1.9.29 已把星图成品改成 QImage 根治，这里再把其余位图缓存（龙凤 / 生肖 /
+        纸纹）一并做兜底重建 —— 它们同理会被平台作废，只是用户未必第一时间发现。
+        """
+        if ev.type() == QEvent.ScreenChangeInternal or (
+                self._DPR_EVENT is not None and ev.type() == self._DPR_EVENT):
+            purge_pixmap_caches()
+            board = getattr(self, "board", None)
+            if board is not None:
+                board.update()
+        super().changeEvent(ev)
+
     # ---------- 窗口位置：记忆 / 贴边吸附 / 初始化 ----------
     SNAP_PX = 14          # 距屏幕工作区边缘 ≤14px 时吸附贴边（只贴边，绝不隐藏）
     _snapping = False     # 类级缺省，保证构造期 moveEvent 也安全
@@ -987,7 +1075,9 @@ class MainWindow(QMainWindow):
         QTimer.singleShot(0, lambda: self._sync_taskbar_tab(fallback=False))
 
     def moveEvent(self, ev):
-        if not self._snapping:
+        # v1.9.29：缩放手柄拖拽期间**关闭贴边吸附** —— 吸附会把窗口整体顶走
+        # 最多 SNAP_PX 像素，手柄随即离开鼠标（用户报「定位和鼠标位置不完全一致」）。
+        if not self._snapping and not self._is_scaling():
             g = self.frameGeometry()
             scr = self._avail_geo()
             x, y = self.x(), self.y()

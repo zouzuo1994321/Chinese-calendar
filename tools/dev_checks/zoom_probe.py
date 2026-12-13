@@ -226,18 +226,65 @@ x0, y0 = win.x(), win.y()
 w0, h0 = win.width(), win.height()
 
 # 右下：向右拖 → 锚定左上角
+# v1.9.30：系数改为「主拖轴 1:1」——
+#   谁在像素上被推得更狠，就由谁决定 k：横向主导 k = 1 + gx/w₀、纵向主导 k = 1 + gy/h₀。
+#   （v1.9.29 的最小二乘投影 k−1 = (gx·w₀+gy·h₀)/(w₀²+h₀²) 把拖动量按长宽比摊到
+#   两轴：面板全开时 w₀/h₀≈0.44，横向拖 100px 只有 16% 变成宽度变化，实测拖 148px
+#   宽只 +25px —— 手感「拖了几乎不动」，用户回拖补偿才导致窗口来回抖。）
+def _dom_k(dx, dy, corner="br", axis=None):
+    gx = float(dx) if corner == "br" else -float(dx)
+    if axis is None:
+        axis = "x" if abs(gx) >= abs(dy) else "y"
+    return 1.0 + (gx / w0 if axis == "x" else dy / h0)
+
+
 g = QPoint(600, 1000)
 win._begin_scale_drag("br", g)
 win._continue_scale_drag(g + QPoint(80, 20))
 app.processEvents()
-k = (w0 + 80) / float(w0)
-ck("⑥ 右下拖拽：宽度按位移缩放", abs(win.width() - round(LW * k)) <= 2,
+k = _dom_k(80, 20)
+ck("⑥ 右下拖拽：宽度按「主拖轴 1:1」缩放", abs(win.width() - round(LW * k)) <= 2,
    "w=%d 期望≈%d" % (win.width(), round(LW * k)))
+ck("⑥ 横拖 80px → 宽度 +80px（1:1 跟手，不再被长宽比衰减）",
+   abs(win.width() - (w0 + 80)) <= 2, "w=%d 期望=%d" % (win.width(), w0 + 80))
 ck("⑥ 右下拖拽：左上角不动（锚定）", (win.x(), win.y()) == (x0, y0),
    "%s vs %s" % ((win.x(), win.y()), (x0, y0)))
 ck("⑥ 右下拖拽：严格等比", abs(win.width() / float(win.height())
                               - LW / float(LH)) < 0.003,
    "%.4f vs %.4f" % (win.width() / float(win.height()), LW / float(LH)))
+# 「跟手」判据：从**真实手柄角**起拖，看手柄角在主拖轴上的偏差。
+# 等比缩放下两轴不可能同时 1:1，故只要求被推得更狠的那条边精确贴手：
+#   横向主导 → 手柄 x = 鼠标 x；纵向主导 → 手柄 y = 鼠标 y（另一轴按 k 反推）。
+win._end_scale_drag()
+win._scale = 1.0
+win._apply_geometry()
+win.move(200, 120)
+app.processEvents()
+_c0 = QPoint(win.x() + win.width(), win.y() + win.height())
+win._begin_scale_drag("br", _c0)
+win._continue_scale_drag(_c0 + QPoint(80, 20))
+app.processEvents()
+_off_x = abs((win.x() + win.width()) - (_c0.x() + 80))
+ck("⑥ 手柄在主拖轴上精确贴手（横拖偏差 ≤2px）", _off_x <= 2,
+   "偏差 %.1fpx" % _off_x)
+win._end_scale_drag()
+
+# 迟滞：轴切换要另一轴超过 1.25 倍才发生（否则两轴接近时宽度会跳变）
+win._scale = 1.0
+win._apply_geometry()
+win.move(200, 120)
+app.processEvents()
+win._begin_scale_drag("br", g)
+win._continue_scale_drag(g + QPoint(80, 20))
+_ax1 = win._scale_drag["axis"]
+win._continue_scale_drag(g + QPoint(80, 100))       # 100 > 80 但未过 1.25 倍
+app.processEvents()
+_ax2 = win._scale_drag["axis"]
+ck("⑥ 两轴接近时主拖轴不来回切（1.25 迟滞）",
+   _ax1 == "x" and _ax2 == "x", "%s / %s" % (_ax1, _ax2))
+win._continue_scale_drag(g + QPoint(80, 110))       # 110 > 80×1.25 → 切到纵向
+_ax3 = win._scale_drag["axis"]
+ck("⑥ 另一轴明显更狠时主拖轴才切换", _ax3 == "y", _ax3)
 win._end_scale_drag()
 
 # 左下：向左拖 → 锚定右上角（右缘 + 顶边不动）
@@ -263,6 +310,9 @@ app.processEvents()
 win._begin_scale_drag("br", g)
 win._continue_scale_drag(g + QPoint(2, 120))
 app.processEvents()
+ck("⑥ 纵拖 120px → 高度 +120px（1:1 跟手）",
+   abs(win.height() - (h0 + 120)) <= 2,
+   "h=%d 期望=%d" % (win.height(), h0 + 120))
 ck("⑥ 纵向主导时也等比（高变宽跟着变）",
    win.height() > h0 and abs(win.width() / float(win.height()) - LW / float(LH)) < 0.003,
    "%dx%d" % (win.width(), win.height()))
@@ -344,6 +394,55 @@ ck("⑩ 不再有硬编码的 setFixedSize(536, …) 旧写法",
 ck("⑩ 手柄常量与绘制在 ui/zoom.py",
    os.path.exists(os.path.join(os.path.dirname(os.path.dirname(
        os.path.dirname(os.path.abspath(__file__)))), "ui", "zoom.py")))
+
+# ---------- ⑪ v1.9.29：贴边吸附不抢位 + 双击小三角复位 ----------
+from ui.zoom import ScaleGrip as _Grip                       # noqa: E402
+
+src_mv = inspect.getsource(MainWindow.moveEvent)
+ck("⑪ 缩放拖拽期间关闭贴边吸附（否则窗口被顶走 ≤14px）",
+   "not self._is_scaling()" in src_mv, src_mv.splitlines()[1].strip())
+
+win._scale = 1.0
+win._apply_geometry()
+win.move(200, 120)
+app.processEvents()
+win._begin_scale_drag("br", QPoint(600, 1000))
+ck("⑪ 拖拽中 _is_scaling() 为真（吸附门生效）", win._is_scaling() is True)
+win._continue_scale_drag(QPoint(600, 1000))
+ck("⑪ 零位移不改尺寸（还没有跳变）", abs(win._scale - 1.0) < 1e-9,
+   "scale=%.3f" % win._scale)
+win._end_scale_drag()
+ck("⑪ 松手后 _is_scaling() 归假（吸附恢复）", win._is_scaling() is False)
+
+# 拖拽中双击复位必须被忽略，否则缩放与移动状态会互相打架
+win._scale = 1.2
+win._apply_geometry()
+win._begin_scale_drag("br", QPoint(600, 1000))
+win._reset_scale()
+ck("⑪ 拖拽中双击复位被忽略", abs(win._scale - 1.2) < 1e-9, "scale=%.3f" % win._scale)
+win._end_scale_drag()
+
+# 正常双击复位 → 100%
+win._scale = 1.45
+win._apply_geometry()
+app.processEvents()
+win._reset_scale()
+app.processEvents()
+_lw_r, _lh_r = win._logical_size()
+_g_r = win._avail_geo()
+ck("⑪ 双击小三角复位到 100%", abs(win._scale - win.DEFAULT_SCALE) < 1e-9,
+   "scale=%.3f" % win._scale)
+ck("⑪ 复位后窗口 = 逻辑尺寸", (win.width(), win.height()) == (_lw_r, _lh_r),
+   "%dx%d 期望 %dx%d" % (win.width(), win.height(), _lw_r, _lh_r))
+ck("⑪ 复位后窗口仍落在工作区内",
+   _g_r.contains(win.x(), win.y())
+   and (win.width() >= _g_r.width() or win.x() + win.width() <= _g_r.right() + 1),
+   "pos=(%d,%d) win=%dx%d scr=%s" % (win.x(), win.y(), win.width(), win.height(),
+                                     _g_r))
+ck("⑪ 手柄实现了双击响应",
+   "_reset_scale" in inspect.getsource(_Grip.mouseDoubleClickEvent))
+ck("⑪ 手柄提示写明「双击恢复」",
+   "双击" in inspect.getsource(_Grip.enterEvent))
 
 for name, ok, detail in R:
     print("%s %s%s" % ("PASS" if ok else "FAIL", name,

@@ -13,6 +13,7 @@ from datetime import date
 
 from lunar_python import Solar
 
+from calendar_app.daojiao import dao_festivals
 from calendar_app.gua import daily_gua
 from calendar_app.holidays import (BUILTIN_YEARS, get_holiday,  # noqa: F401
                                    is_makeup_workday)
@@ -180,6 +181,31 @@ def get_lucky_colors(lunar) -> dict:
         return {}
 
 
+# --------------------------------------------------------------------------
+# 五之二、幸运数字（v1.9.32）
+# --------------------------------------------------------------------------
+# 口径：**河图数**——「天一生水，地六成之；地二生火，天七成之；天三生木，
+# 地八成之；地四生金，天九成之；天五生土，地十成之」。
+# 即 水 1/6、火 2/7、木 3/8、金 4/9、土 5/10，每行取「成数 + 生数」两个数。
+# 取**当日日干**的五行（与幸运色同一基准，见 `get_lucky_colors`），保证
+# 「颜色」与「数字」两栏同源、不会出现「火日配木数」这类自相矛盾。
+# 不用 `getDayNaYin`（纳音五行逐日不同、与颜色栏基准不一致）也不用四柱全局
+# 五行统计（会摊平、天天 3~4 个数字，失去「当日」含义）。
+HETU_NUMBERS = {"水": (1, 6), "火": (2, 7), "木": (3, 8), "金": (4, 9), "土": (5, 10)}
+
+
+def get_lucky_numbers(lunar) -> list:
+    """当日幸运数字（河图数，按日干五行取一对）。"""
+    try:
+        gan = lunar.getDayInGanZhi()[0]
+        x = GAN_WUXING.get(gan)
+        if not x:
+            return []
+        return list(HETU_NUMBERS[x])
+    except Exception:
+        return []
+
+
 def build_advice(info: dict) -> dict:
     """按事业 / 感情 / 出行 / 财务生成当日简明建议（规则版）。"""
     zhixing = info.get("zhixing", "")
@@ -316,14 +342,49 @@ def get_day_info(d: date) -> dict:
     else:
         grade, grade_tip = "大凶", "诸事宜守，宜静养、避争端、勿举大事"
 
-    # ---- 节气 ----
+    # ---- 节气（v1.9.29 用户要求「节气应该当天显示」）---
+    # 只取**当天**的节气：`lunar.getJieQi()` 仅在节气当日返回名称，其余日子为空。
+    # 旧实现会回退成「下一个节气（将至）」，导致中间那格整年都在倒数下一个节气，
+    # 与「今天是什么日子」无关 —— 该回退已删除。
     jieqi = _safe(lunar.getJieQi, "")
+    # v1.9.30：**只给页头副行用**的「下一个节气」。
+    # 用户口径：中间格必须「节气当天才显示」（v1.9.29 已改），但页头右上那行
+    # 要「沿用上一版本」——也就是「节气 冬至（将至）」的下一节气提示。
+    # 两者拆成两个字段：`jieqi` 仅当日、`jieqi_next` 恒为下一个节气（不带后缀，
+    # 后缀「（将至）」由 page 侧拼，避免和旧数据里的「（将至）」二次叠加）。
+    jieqi_next = ""
     if not jieqi:
+        _next = getattr(lunar, "getNextJieQi", None)
+        if _next is not None:
+            try:
+                jieqi_next = _next().getName()
+            except Exception:
+                jieqi_next = ""
+    # ---- 农历节日（含道家三元节：上元 / 中元 / 下元）----
+    # `getFestivals()` 是主流农历节日（春节 / 元宵 / 端午 / 中秋…），
+    # `getOtherFestivals()` 是民俗与道家节日（中元 / 下元 / 祭灶 / 顺星…）；
+    # 主流在前 ⇒ 同日多个时优先展示更通行的那个。
+    festivals = []
+    for _fn in (getattr(lunar, "getFestivals", None),
+                getattr(lunar, "getOtherFestivals", None)):
+        if _fn is None:
+            continue
         try:
-            jieqi = lunar.getNextJieQi().getName() + "（将至）"
+            for _name in (_fn() or []):
+                if _name and _name not in festivals:
+                    festivals.append(_name)
         except Exception:
-            jieqi = "—"
+            pass
+    festival = festivals[0] if festivals else ""
 
+    # ---- 中国道教节日（v1.9.32）----
+    # `getFestivals()` / `getOtherFestivals()` 只覆盖主流民俗节日（春节 / 端午 /
+    # 中元 / 下元 …），覆盖面远小于《中国道教节日》全表（天腊之辰 / 三会日 /
+    # 郝真人圣诞 / 斗姆元君圣诞 …）。故并入 `calendar_app/daojiao.py` 的自建表。
+    # 口径：闰月不加节（道教节日全按正腊月的序数记）；冬至 / 夏至两个节令
+    # 另有圣诞（元始天尊 / 灵宝天尊），由 `dao_festivals()` 一并补入。
+    dao_list = dao_festivals(abs(lunar.getMonth()), lunar.getDay(),
+                             jieqi=jieqi, leap=lunar.getMonth() < 0)
     leap = lunar.getMonth() < 0
     month_cn = lunar.getMonthInChinese()
     info = {
@@ -345,6 +406,14 @@ def get_day_info(d: date) -> dict:
         "day_shengxiao": lunar.getDayShengXiao(),
         "day_zhi": lunar.getDayInGanZhi()[-1],
         "jieqi": jieqi,
+        # v1.9.30：页头副行的「下一个节气」（当日无节气时非空），仅用于提示文案
+        "jieqi_next": jieqi_next,
+        # v1.9.29：农历/道家节日（首个用于中间格与页头副行展示，全量留档供悬停/调试）
+        "festival": festival,
+        "festivals": festivals,
+        # v1.9.32：中国道教节日（全量，保序去重；首个用于中间格标题）
+        "daojiao": dao_list,
+        "daojiao_first": dao_list[0] if dao_list else "",
         "zhixing": zhixing,
         "tianshen": tianshen,
         "tianshen_type": tianshen_type,
@@ -384,6 +453,7 @@ def get_day_info(d: date) -> dict:
     info["xiu_gong"] = _safe(lunar.getGong, "")
     info["lucky_hours"] = get_lucky_hours(lunar)
     info["lucky_colors"] = get_lucky_colors(lunar)
+    info["lucky_numbers"] = get_lucky_numbers(lunar)   # v1.9.32 河图数
     info["advice"] = build_advice(info)
     info["wisdom"] = get_daily_wisdom(d)
     return info

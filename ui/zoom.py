@@ -110,7 +110,8 @@ class ScaleGrip(QWidget):
         self._fade.start()
 
     def enterEvent(self, ev):
-        self.setToolTip("按住拖动：等比缩放（当前 %d%%）" % self._win.scale_percent())
+        self.setToolTip("按住拖动：等比缩放（当前 %d%%）\n双击：恢复默认大小"
+                        % self._win.scale_percent())
         self._fade_to(1.0)
         super().enterEvent(ev)
 
@@ -162,6 +163,22 @@ class ScaleGrip(QWidget):
     def mouseReleaseEvent(self, ev):
         self._win._end_scale_drag()
         super().mouseReleaseEvent(ev)
+
+    # ---------- 双击 = 恢复默认大小（v1.9.29） ----------
+    def mouseDoubleClickEvent(self, ev):
+        """用户要求：「双击小三角可以恢复默认大小」。
+
+        事件顺序是 press → release → doubleClick → release，所以到达这里时
+        `_begin_scale_drag` / `_end_scale_drag` 已经走完一轮、`_scale_drag`
+        已归 None，复位不会与拖拽状态打架（`_reset_scale` 里另有一道保险）。
+        """
+        if ev.button() == Qt.LeftButton:
+            self._win._reset_scale()
+            self.setToolTip("按住拖动：等比缩放（当前 %d%%）\n双击：恢复默认大小"
+                            % self._win.scale_percent())
+            ev.accept()
+            return
+        super().mouseDoubleClickEvent(ev)
 
 
 __all__ = ["ZoomView", "ScaleGrip", "BOARD_BG", "GRIP_INK"]

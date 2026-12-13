@@ -25,7 +25,7 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.dirname(
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
 from PySide6.QtCore import QRect                                  # noqa: E402
-from PySide6.QtGui import QColor, QImage                          # noqa: E402
+from PySide6.QtGui import QColor, QImage, QPixmap                  # noqa: E402
 from PySide6.QtWidgets import QApplication                        # noqa: E402
 
 from _box import make_box                                         # noqa: E402
@@ -163,6 +163,47 @@ ck("⑥ 空位图未进正缓存",
 time.sleep(T.RETRY_COOLDOWN + 0.15)
 s2 = T._pix_scaled(logo, 40, 40)
 ck("⑥ 恢复后自动重取", not s2.isNull(), "%dx%d" % (s2.width(), s2.height()))
+
+# ---------- ⑦ v1.9.29：成品缓存改 QImage（QPixmap 是平台资源，会被作废） ----------
+# 根因（用户第二次报同一现象）：QPixmap 被平台作废后 isNull() 仍为 False，
+# drawPixmap() 静默画 0 笔 —— 缓存握着它 ⇒ 星图空白且回不来。改用 QImage 直绘。
+import inspect as _insp                                            # noqa: E402
+
+_xk = list(T._XIU_PIX_CACHE.keys())[:1]
+ck("⑦ 成品缓存存的是 QImage（不再是 QPixmap）",
+   bool(_xk) and isinstance(T._XIU_PIX_CACHE[_xk[0]], QImage),
+   type(T._XIU_PIX_CACHE[_xk[0]]).__name__ if _xk else "空缓存")
+ck("⑦ 成品缓存与 _XIU_OUT_CACHE 是同一个字典（旧探针别名仍可用）",
+   T._XIU_PIX_CACHE is T._XIU_OUT_CACHE)
+
+_GREEN = QColor("#1f9c3d")
+T.xiu_pixmap("角", _GREEN, 77, 49)
+_has_pm = [k for k, v in T._XIU_PIX_CACHE.items() if isinstance(v, QPixmap)]
+ck("⑦ 成品缓存里没有任何 QPixmap（平台位图一律不驻留）", not _has_pm,
+   str(_has_pm[:2]))
+
+# 全透明成品必须被 _has_ink() 挡住：既不返回也不进缓存
+_blank = QImage(10, 10, QImage.Format_ARGB32_Premultiplied)
+_blank.fill(0)
+ck("⑦ _has_ink() 判出全透明成品", T._has_ink(_blank) is False)
+_ok_img = T.xiu_image("角", _GREEN, 77, 49)
+ck("⑦ _has_ink() 认正常成品", T._has_ink(_ok_img) is True,
+   "%dx%d" % (_ok_img.width(), _ok_img.height()))
+
+# 位图缓存整体清理（屏幕 / DPI 变化时窗口会调用）
+T._pix_scaled(T.IMG_LOGO, 40, 40)
+T._paper_pixmap(64, 64)
+ck("⑦ purge 前四类位图缓存都有内容",
+   bool(T._PIX_SCALED_CACHE) and bool(T._PAPER_CACHE) and bool(T._XIU_OUT_CACHE))
+T.purge_pixmap_caches()
+ck("⑦ purge_pixmap_caches() 清空平台位图缓存",
+   not T._PIX_CACHE and not T._PIX_SCALED_CACHE and not T._PAPER_CACHE
+   and not T._XIU_OUT_CACHE)
+ck("⑦ purge 不动素材 QImage 与索引（不必重读盘）",
+   bool(T._XIU_SRC_CACHE) and bool(T._XIU_INDEX))
+_src_ce = _insp.getsource(MainWindow.changeEvent)
+ck("⑦ 窗口挂上了屏幕 / DPI 变化的兜底重建",
+   "ScreenChangeInternal" in _src_ce and "purge_pixmap_caches" in _src_ce)
 
 # ---------- 报告 ----------
 print("\n==== 二十八宿星图容错 ====")

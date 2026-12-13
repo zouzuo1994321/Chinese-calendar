@@ -75,6 +75,10 @@ pump(1.0)
 hwnd = int(win.winId())
 user32.SetForegroundWindow(hwnd)
 pump(0.4)
+# v1.9.29：先把光标挪到窗口**外面**再挪进来 —— 否则若光标本来就停在目标点附近，
+# 「进入窗口」那一次移动不会产生 WM_MOUSEMOVE，无按键 hover 全组都会假失败。
+user32.SetCursorPos(2, 2)
+pump(0.30)
 
 
 def page_global(lx, ly):
@@ -158,10 +162,10 @@ win.move(260, 40)
 pump(0.6)
 x0, y0, w0, h0 = geom()
 cbr = win.mapToGlobal(br.geometry().center())
-drag_from((cbr.x(), cbr.y()), 110, 0)
+drag_from((cbr.x(), cbr.y()), 110, 250)
 pump(0.4)
 x1, y1, w1, h1 = geom()
-ck("③ 按住右下三角拖动 → 窗口变大", w1 > w0 + 40, "%dx%d → %dx%d" % (w0, h0, w1, h1))
+ck("③ 按住右下三角沿对角拖动 → 窗口变大", w1 > w0 + 90, "%dx%d → %dx%d" % (w0, h0, w1, h1))
 ck("③ 缩放严格等比", abs(w1 / float(h1) - LWR[0] / float(LWR[1])) < 0.004,
    "%.4f vs %.4f" % (w1 / float(h1), LWR[0] / float(LWR[1])))
 ck("③ 左上角不动（锚定）", (x1, y1) == (x0, y0), "%s → %s" % ((x0, y0), (x1, y1)))
@@ -177,10 +181,11 @@ pump(0.6)
 x0, y0, w0, h0 = geom()
 right0 = x0 + w0
 cbl = win.mapToGlobal(bl.geometry().center())
-drag_from((cbl.x(), cbl.y()), -90, 0)
+drag_from((cbl.x(), cbl.y()), -90, 200)
 pump(0.4)
 x1, y1, w1, h1 = geom()
-ck("④ 按住左下三角拖动 → 窗口变大", w1 > w0 + 30, "%dx%d → %dx%d" % (w0, h0, w1, h1))
+ck("④ 按住左下三角沿对角拖动 → 窗口变大", w1 > w0 + 60,
+   "%dx%d → %dx%d" % (w0, h0, w1, h1))
 ck("④ 右缘不动（锚定）", abs((x1 + w1) - right0) <= 2,
    "right %d → %d" % (right0, x1 + w1))
 ck("④ 顶边不动", y1 == y0, "y %d → %d" % (y0, y1))

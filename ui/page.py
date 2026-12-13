@@ -8,7 +8,7 @@ from PySide6.QtCore import (QPoint, QPointF, QRect, QRectF, Qt, QEvent, QTimer,
 from PySide6.QtGui import (QBrush, QColor, QCursor, QFont, QFontMetricsF,
                            QLinearGradient, QPainter, QPen)
 from PySide6.QtWidgets import (QApplication, QComboBox, QPushButton, QSlider,
-                               QWidget, QToolTip)
+                               QWidget)
 
 from calendar_app import fonts as calendar_app_fonts
 from calendar_app.engine import (get_day_info, SHENGXIAO_LIST, SHENGXIAO_2CHAR,
@@ -19,8 +19,9 @@ from calendar_app import version as VER
 
 from ui.theme import (COLOR_CHIPS, _font, _lf_asset, _painter_shear, _paper_pixmap,
                       _pix_cached, _pix_scaled, _tone_of, palette_for,
-                      use_builtin_fonts, xiu_pixmap, EN_FONT, IMG_BAGUA, INK,
+                      use_builtin_fonts, xiu_image, EN_FONT, IMG_BAGUA, INK,
                       NUM_FONT, SHEAR, ZH_FONT, ZH_SONG, ZH_WISDOM, _ZODIAC_DIR)
+from ui.tipbox import TipBox
 
 
 class CalendarPage(QWidget):
@@ -96,6 +97,9 @@ class CalendarPage(QWidget):
     # v1.9.23 曾用 `XIU_SCALE = 1.5` 放大自绘线稿；**v1.9.24 起改用用户提供的
     # 300×300 古刻本 PNG 贴图**（见 `_paint_xiu`），改为「裁到墨迹 + 等比缩放进图形区
     # 77×49」，已是该区域能给出的最大尺寸，故该缩放旋钮已退役、不再使用。
+    # v1.9.32：中间格（道教节日 / 农历节日 / 节气 标题）的命中区，悬停弹全量清单。
+    # 与 `_paint_middle_band` 的 `drawRect(186, y=322, 148, h=56)` 逐项一致。
+    MIDDLE_RECT = QRect(186, 322, 148, 56)
 
     month_toggle_requested = Signal()
     day_toggle_requested = Signal()
@@ -124,10 +128,19 @@ class CalendarPage(QWidget):
         self._dwell_timer.timeout.connect(self._show_advice_tip)
         # v1.9.17：今日卦象方框悬停 → 弹出卦象解释（停留 200ms，防扫过误弹）
         self._hover_gua = False
+        # v1.9.31：自绘悬停提示（QToolTip 会自行收起，见 ui/tipbox.py 顶部说明）
+        self._tip = None
         self._gua_dwell_timer = QTimer(self)
         self._gua_dwell_timer.setInterval(200)
         self._gua_dwell_timer.setSingleShot(True)
         self._gua_dwell_timer.timeout.connect(self._show_gua_tip)
+        # v1.9.32：中间格（道教节日 / 农历节日 / 节气）悬停 → 弹出**全量**清单。
+        # 标题行只放得下首项（见 `middle_title` 的 7 字上限），同日多条时靠这里看全。
+        self._hover_middle = False
+        self._mid_dwell_timer = QTimer(self)
+        self._mid_dwell_timer.setInterval(220)
+        self._mid_dwell_timer.setSingleShot(True)
+        self._mid_dwell_timer.timeout.connect(self._show_middle_tip)
         # 生肖框悬停弹层：150ms 停留（防止扫过顶栏时误弹）
         self._zx_hover_timer = QTimer(self)
         self._zx_hover_timer.setInterval(150)
@@ -326,6 +339,10 @@ class CalendarPage(QWidget):
     def set_date(self, d: date):
         self.info = get_day_info(d)
         self._theme_controls()
+        self._hide_tip()          # v1.9.31：撕页后旧提示内容已过期，先收掉
+        # v1.9.32：换日后中间格是否有节日/节气会变，悬停态与停留计时一并清零
+        self._hover_middle = False
+        self._mid_dwell_timer.stop()
         self.update()
 
     def set_zodiac_report(self, rep: dict):
@@ -343,6 +360,7 @@ class CalendarPage(QWidget):
         return self.host_window or self.window()
 
     def mousePressEvent(self, ev):
+        self._hide_tip()          # v1.9.31：按下即收提示（与 Qt 原生 tooltip 一致）
         if ev.button() != Qt.LeftButton:
             return super().mousePressEvent(ev)
         pos = ev.position()
@@ -387,7 +405,7 @@ class CalendarPage(QWidget):
                 break
         if hit_key != self._hover_advice_key:
             self._hover_advice_key = hit_key
-            QToolTip.hideText()              # 切换卡片立即收起旧提示
+            self._hide_tip()                 # 切换卡片立即收起旧提示
             if hit_key:
                 self._hover_advice_rect = next(
                     r for k, r in self._advice_rects() if k == hit_key)
@@ -398,16 +416,30 @@ class CalendarPage(QWidget):
         on_gua = self.GUA_RECT.contains(hx, hy) and bool(self.info.get("gua"))
         if on_gua != self._hover_gua:
             self._hover_gua = on_gua
-            QToolTip.hideText()
+            self._hide_tip()
             if on_gua:
                 self._gua_dwell_timer.start()
             else:
                 self._gua_dwell_timer.stop()
+        # v1.9.32：中间格（道教节日 / 农历节日）—— 只在当日确实有节日时才给
+        # 手型与提示。标题行只放得下首条，多条日（如五月初五有 4 条道教节日）
+        # 靠这里看全；无节日的日子中间格是「值神 + 建除」，无需解释。
+        _md = self.info
+        _has_mid = bool(_md.get("daojiao") or _md.get("festivals"))
+        on_mid = self.MIDDLE_RECT.contains(hx, hy) and _has_mid
+        if on_mid != self._hover_middle:
+            self._hover_middle = on_mid
+            self._hide_tip()
+            if on_mid:
+                self._mid_dwell_timer.start()
+            else:
+                self._mid_dwell_timer.stop()
         hand = (self.TAB_MONTH_RECT.contains(hx, hy) or
                 self.TAB_DAY_RECT.contains(hx, hy) or
                 self.CENTER_DATE_RECT.contains(hx, hy) or
                 self.TITLE_RECT.contains(hx, hy) or
                 hit_key is not None or           # 卡片也给出手型光标，提示可悬停
+                on_mid or                        # 中间格（有节日/节气时）
                 on_gua)                          # 卦象方框同上
         self.setCursor(Qt.PointingHandCursor if hand else Qt.ArrowCursor)
         super().mouseMoveEvent(ev)
@@ -416,12 +448,19 @@ class CalendarPage(QWidget):
         self._win_drag = None
         super().mouseReleaseEvent(ev)
 
+    def hideEvent(self, ev):
+        """页面被隐藏（窗口收起 / 撕页动画）时把提示一起收掉，别留在屏幕上。"""
+        self._hide_tip()
+        super().hideEvent(ev)
+
     def leaveEvent(self, ev):
         self._hover_advice_key = None
         self._dwell_timer.stop()
         self._hover_gua = False
         self._gua_dwell_timer.stop()
-        QToolTip.hideText()
+        self._hover_middle = False
+        self._mid_dwell_timer.stop()
+        self._hide_tip()
         self.unsetCursor()
         super().leaveEvent(ev)
 
@@ -611,14 +650,16 @@ class CalendarPage(QWidget):
         left = "%s年 · %s" % (info["lunar_year_cn"],
                              ANIMAL_TO_2CHAR.get(info["lunar_year_shengxiao"],
                                                  info["lunar_year_shengxiao"]))
-        right = "节气 %s" % info["jieqi"]
+        right = self.header_right(info)
         if info["holiday"]:
             right = "法定假日 · %s" % info["holiday"]
         # v1.9.18：调休上班日（周末上班）→ 标注「调休上班」并保持绿色主题
         elif info.get("workday"):
             right = "调休上班（周末）"
         p.drawText(QRect(34, 100, 210, 18), Qt.AlignLeft | Qt.AlignVCenter, left)
-        p.drawText(QRect(276, 100, 210, 18), Qt.AlignRight | Qt.AlignVCenter, right)
+        if right:
+            p.drawText(QRect(276, 100, 210, 18), Qt.AlignRight | Qt.AlignVCenter,
+                       right)
         # 中：今日成语（v1.8.9）——分数取「生肖分优先，未选生肖用本日分」；
         # 字体同箴 / 谶标题（华文中宋 Black），颜色随主题红绿（dark）。
         rep = self.zodiac_report
@@ -730,6 +771,63 @@ class CalendarPage(QWidget):
         p.drawText(self.NUM_RECT, Qt.AlignCenter, text)
         p.restore()
 
+    @staticmethod
+    def header_right(info):
+        """页头副行右侧：**沿用 v1.9.28 的节气口径**。
+
+        当日有节气 → 「节气 冬至」；当日没有 → 「节气 冬至（将至）」预告。
+        v1.9.29 曾把这行换成 `middle_title()`（节日优先、且只认当日节气），
+        结果没有节气的日子这一行**整块消失**（用户截图红框处变空），故拆成
+        独立口径：中间格按「节气当天才显示」，页头仍保留「下一个节气（将至）」。
+        两个字段分工见 `calendar_app/engine.py` 的 `jieqi` / `jieqi_next`。
+        """
+        j = (info.get("jieqi") or "").split("（")[0].strip()
+        if j:
+            return "节气 %s" % j
+        n = (info.get("jieqi_next") or "").split("（")[0].strip()
+        if n:
+            return "节气 %s（将至）" % n
+        return ""
+
+    @staticmethod
+    def middle_title(info):
+        """中间格标题：**农历节日 > 节气 > 道教节日**，宽裕时才用「·」连接。
+
+        v1.9.29 用户要求：「优先显示 农历道家节日，然后再是节气，如果节日和
+        节气都有则中间加上 · 符号」。两者都没有时返回空串，中间格改用与
+        「有节日」时相同的两行常规字号（v1.9.30：不再放大填满）。
+
+        v1.9.32 并入《中国道教节日》全表后，**道教节日只作兜底**、排在最后：
+        民俗节日（春节 / 端午 / 龙头节）与二十四节气才是用户一眼要认的东西，
+        让「土地正神诞」顶掉「龙头节」、让「元始天尊诞辰」顶掉「冬至」都是
+        可读性倒退。故只有「既没有民俗节日、也没有节气」的日子（原本中间格
+        是「值神 + 建除」两行）才改显道教节日 —— **纯增量，已认可的显示不变**。
+        同日多条道教节日受 148px 限宽只能显示首条，全量清单走中间格悬停
+        （`CalendarPage.middle_tip`）。
+
+        连接规则：19px 汉字宽约 19px、连接符「 · 」约 16px ⇒ 148px 只够
+        **两项合计 7 字**。超了宁可只留首项，也不能让 `_fit_size` 把主行缩到
+        9px（用户对「中间格字体忽大忽小」极敏感，见 v1.9.30）。
+
+        节气的「（将至）」后缀属 v1.9.28 及更早的历史数据，这里一并剥掉，
+        保证旧快照 / 旧设置回放时不会把「将至」又漏出来。
+        """
+        def _clean(v):
+            return (v or "").split("（")[0].strip()
+
+        festival = _clean(info.get("festival"))
+        jieqi = _clean(info.get("jieqi"))
+        if festival:
+            if jieqi and len(festival) + len(jieqi) <= CalendarPage.MIDDLE_JOIN_MAX_CHARS:
+                return "%s · %s" % (festival, jieqi)
+            return festival
+        if jieqi:
+            return jieqi
+        return _clean(info.get("daojiao_first"))
+
+    #: 中间格主行「A · B」拼接的字数上限（19px / 148px 实测值，见 `middle_title`）
+    MIDDLE_JOIN_MAX_CHARS = 7
+
     def _paint_middle_band(self, p):
         info = self.info
         main, dark = self.P["main"], self.P["dark"]
@@ -746,13 +844,29 @@ class CalendarPage(QWidget):
                    "农历%s年%s月%s" % (info["lunar_year_cn"], info["lunar_month_cn"],
                                       info["lunar_month_size"]))
         p.drawRect(186, y, 148, h)
-        p.setFont(_font(19, ZH_FONT, QFont.Black))
-        jie = info["jieqi"].split("（")[0] if info["jieqi"] else "—"
-        p.drawText(QRect(186, y + 3, 148, 28), Qt.AlignCenter, jie)
-        p.setFont(_font(12, ZH_FONT))
-        p.drawText(QRect(186, y + 33, 148, 18), Qt.AlignCenter,
-                   "%s %s · 建除%s日" % (info["tianshen_type"], info["tianshen"],
-                                        info["zhixing"]))
+        p.setPen(QPen(dark))
+        title = self.middle_title(info)
+        if title:
+            # 上：节日 / 节气（二者都有则「节日 · 节气」），自适应字号恒定一行
+            self._draw_fit_line(p, title, QRect(186, y + 2, 148, 28),
+                                19, ZH_FONT, QFont.Black, Qt.AlignHCenter)
+            p.setPen(QPen(dark))
+            p.setFont(_font(12, ZH_FONT))
+            p.drawText(QRect(186, y + 33, 148, 18), Qt.AlignCenter,
+                       "%s %s · 建除%s日" % (info["tianshen_type"], info["tianshen"],
+                                            info["zhixing"]))
+        else:
+            # v1.9.30：既无节日也无节气 → **不放大**，改用与「有节日」时完全相同的
+            # 两行规格（19px 主行 + 12px 副行），字号观感与 #2 参考图一致。
+            # v1.9.29 曾把这两段放大到 24px 两行填满整格，用户反馈「字体太大」。
+            # 主行 = 值神（黄道/黑道 + 神名），副行 = 建除十二值。
+            self._draw_fit_line(p, "%s %s" % (info["tianshen_type"], info["tianshen"]),
+                                QRect(186, y + 2, 148, 28),
+                                19, ZH_FONT, QFont.Black, Qt.AlignHCenter)
+            p.setPen(QPen(dark))
+            p.setFont(_font(12, ZH_FONT))
+            p.drawText(QRect(186, y + 33, 148, 18), Qt.AlignCenter,
+                       "建除%s日" % info["zhixing"])
         p.drawRect(340, y, 150, h)
         p.setFont(_font(22, ZH_FONT, QFont.Black))
         p.drawText(QRect(340, y + 3, 150, 28), Qt.AlignCenter, info["week_cn"])
@@ -932,13 +1046,18 @@ class CalendarPage(QWidget):
         z_w = self.GUA_RECT.left() - 8 - z_x
         self._draw_fit_line(p, ztxt, QRect(z_x, y + dy, z_w, 22), 14, ZH_FONT,
                             QFont.Black, Qt.AlignLeft)
-        # 值神 / 神煞 / 吉凶评语（v1.9.19）：**恒定一行，不再折行**。
+        # 幸运数字 / 神煞 / 吉凶评语（v1.9.19 起**恒定一行，不折行**）。
         # v1.9.17 曾「一行放不下则折成两行」；用户 v1.9.19 反馈：
         # 「值神还是不用分两行了，保持一行显示，如果太长显示不全则自动缩小字体间隔」
         # ——改为单行缩排自适应（字号 12 → 11 并按需收紧字距），行带高度固定
         # 2×15px 不变，单行仍在带内垂直居中（沿用 v1.9.18 的行高口径）。
-        tail = "值神%s·%s｜吉神%d 凶煞%d ｜ %s" % (
-            info["tianshen_type"], info["tianshen"],
+        # v1.9.32：用户反馈「红框部分重复了，把下面的删掉」——中间格副行/主行
+        # 已经写了「值神 黑道·勾陈」，这里再写一遍「值神黑道·勾陈｜」纯属重复，
+        # 故整段前缀删掉，空出的位置改放**幸运数字**（河图数，按日干五行取一对，
+        # 见 `calendar_app/engine.py::get_lucky_numbers`）。
+        nums = "、".join(str(n) for n in (info.get("lucky_numbers") or []))
+        tail = "幸运数字 %s｜吉神%d 凶煞%d ｜ %s" % (
+            nums or "—",
             len(info["jishen"]), len(info["xiongsha"]), info["fortune_tip"])
         avail = self.GUA_RECT.left() - 8 - 94
         row_h, band_h = 15, 2 * 15
@@ -1175,13 +1294,19 @@ class CalendarPage(QWidget):
         # 图形区：卡片上框线墨迹(573..574)下留 2 行 → 577；宿名行矩形顶 626 上留 2 行 → 625。
         # 即 49 行高、与 `XIU_RECT` 同宽（77），横向居中于格中心（与宿名同轴）。
         box = QRect(r.left(), r.top() - 7, r.width(), 49)
-        pm = xiu_pixmap(xiu, main, box.width(), box.height())
-        if not pm.isNull():
-            p.drawPixmap(box.left() + (box.width() - pm.width()) // 2,
-                         box.top() + (box.height() - pm.height()) // 2, pm)
+        # v1.9.29：改「缓存的成品 **QImage** + drawImage」。
+        # v1.9.28 及更早缓存的是 QPixmap，而 QPixmap 是平台资源 —— 显示器休眠 /
+        # DPI 变化 / 会话切换会让平台作废已分配的 surface，`isNull()` 仍是 False，
+        # `drawPixmap()` 却静默画 0 笔，于是「星图空白、宿名照常、且回不来」。
+        # QImage 在 CPU 内存里，不存在作废；光栅引擎下 drawImage 与 drawPixmap
+        # 同为一次位块传送，帧成本不变。
+        img = xiu_image(xiu, main, box.width(), box.height())
+        if not img.isNull():
+            p.drawImage(box.left() + (box.width() - img.width()) // 2,
+                        box.top() + (box.height() - img.height()) // 2, img)
         else:
-            # v1.9.28 兜底：素材一时读不到（frozen 下 _MEI 被清理 / 文件被占用）时，
-            # 退回 v1.9.22 的矢量线稿，星图位置绝不整格留白。素材恢复后自动换回 PNG。
+            # v1.9.28 兜底：素材一时读不到（frozen 下 _MEI 被清理 / 文件被占用）
+            # 或成品全透明时，退回 v1.9.22 的矢量线稿，星图位置绝不整格留白。
             self._paint_xiu_fallback(p, xiu, box, main)
 
         # 宿名（柳土獐 / 角木蛟 …），10px 黑体居中；矩形顶 r.bottom()-12，墨迹下缘距
@@ -1199,7 +1324,7 @@ class CalendarPage(QWidget):
 
         `calendar_app.xiu28.XIU_STARS` 的坐标是 0..1 归一化值，这里等比映射进 ``box``
         并留 4px 内边距；点、线都按当前主题主色画，视觉上是「简笔星图」而不是空白。
-        仅在 `xiu_pixmap()` 返回空 pixmap 时调用（见 `_paint_xiu`）。
+        仅在 `xiu_image()` 返回空图时调用（见 `_paint_xiu`）。
         """
         fig = xiu_figure(xiu)
         if not fig:
@@ -1236,6 +1361,31 @@ class CalendarPage(QWidget):
             rects.append((key, QRect(x, cy, cell_w, cell_h)))
         return rects
 
+    # ---------- 悬停提示（v1.9.31：自绘 TipBox 取代 QToolTip） ----------
+    def _tip_box(self):
+        """惰性创建提示框（顶层窗口，不进布局）。"""
+        if getattr(self, "_tip", None) is None:
+            self._tip = TipBox()
+        return self._tip
+
+    def _show_tip(self, text):
+        """显示提示：锚定光标、配色随主题（红 / 绿），由悬停状态驱动、**不自动消失**。"""
+        if not text:
+            self._hide_tip()
+            return
+        self._tip_box().show_text(text, QCursor.pos(),
+                                  self.P["box_bg"], self.P["dark"], self.P["main"],
+                                  calendar_app_fonts.sans_css())
+
+    def _hide_tip(self):
+        tip = getattr(self, "_tip", None)
+        if tip is None:
+            return
+        try:
+            tip.hide_tip()
+        except RuntimeError:      # 程序退出时顶层提示窗可能已被 Qt 销毁
+            self._tip = None
+
     def _show_advice_tip(self):
         """悬停停留后，把当前卡片的完整建议以 tooltip 形式展示（卡内截断不限）。"""
         if not self._hover_advice_key or not self._hover_advice_rect:
@@ -1243,8 +1393,7 @@ class CalendarPage(QWidget):
         full = self.info["advice"].get(self._hover_advice_key, "")
         if not full:
             return
-        # 锚定到卡片矩形下方，避免遮住卡片本身
-        QToolTip.showText(QCursor.pos(), full, self, self._hover_advice_rect)
+        self._show_tip(full)
 
     def _show_gua_tip(self):
         """悬停停留后，弹出「今日卦象」的完整解释（卦名 / 内外卦 / 简释）。"""
@@ -1252,7 +1401,40 @@ class CalendarPage(QWidget):
             return
         text = gua_tip(self.info.get("gua"))
         if text:
-            QToolTip.showText(QCursor.pos(), text, self, self.GUA_RECT)
+            self._show_tip(text)
+
+    def middle_tip(self, info):
+        """中间格的悬停正文：道教节日 / 农历节日 / 节气 / 值神建除，逐项一行。
+
+        为什么要这个提示：`middle_title()` 受 148px 宽度限制只放得下**首条**
+        （农历五月初五这天 `info["daojiao"]` 有 4 条、`info["festivals"]` 还有
+        「端午节」），全量清单只能走悬停。当日既无道教节日又无农历节日时返回
+        空串 ⇒ 不弹（中间格的「值神 + 建除」本身已经看得见）。
+        """
+        lines = []
+        dao = [n for n in (info.get("daojiao") or []) if n]
+        if dao:
+            lines.append("道教节日：" + "、".join(dao))
+        fest = [n for n in (info.get("festivals") or [])
+                if n and n not in dao]
+        if fest:
+            lines.append("农历节日：" + "、".join(fest))
+        if not lines:
+            return ""
+        jq = (info.get("jieqi") or "").split("（")[0].strip()
+        if jq:
+            lines.append("节气：%s" % jq)
+        # 值神 / 建除始终补一行：有节日时这两项被挤到副行、字号只有 12px
+        lines.append("值神：%s %s · 建除%s日" % (
+            info.get("tianshen_type", ""), info.get("tianshen", ""),
+            info.get("zhixing", "")))
+        return "\n".join(lines)
+
+    def _show_middle_tip(self):
+        """悬停停留后，弹出中间格的完整节日清单。"""
+        if not self._hover_middle:
+            return
+        self._show_tip(self.middle_tip(self.info))
 
     def _paint_advice(self, p):
         """事业 / 感情 / 出行 / 财务 分项建议。"""
